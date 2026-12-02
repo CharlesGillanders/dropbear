@@ -29,6 +29,12 @@
 #include "dbrandom.h"
 #include "runopts.h"
 
+#ifdef __VMS
+/* vms/vms_random.c - see vms/PORTING.md section 12 */
+int vms_seed_from_file(void);
+void vms_collect_jitter(void);
+#endif
+
 /* this is used to generate unique output from the same hashpool */
 static uint32_t counter = 0;
 /* the max value for the counter, so it won't integer overflow */
@@ -246,24 +252,37 @@ void seedrandom() {
 	}
 #endif
 
+#ifdef __VMS
+	/* VMS has neither getrandom() nor /dev/urandom. The VMS-specific
+	 * entropy (vms/vms_random.c: a persisted, host-seeded file plus local
+	 * timer/LIB$GETJPI jitter) is mixed in further down, via addrandom(),
+	 * AFTER hashpool is finalised and donerandinit is set - not here,
+	 * where anything fed into the LOCAL hs would be silently discarded by
+	 * the sha256_done() below. This mirrors how this codebase already
+	 * mixes in host keys post-hoc elsewhere (see runopts.c). See
+	 * vms/PORTING.md section 12 for the full design and why the seed
+	 * file's handling is treated as the security-critical part. */
+	urandom_seeded = 1;
+#else
 	if (!urandom_seeded) {
 #if DROPBEAR_USE_PRNGD
-		if (process_file(&hs, DROPBEAR_PRNGD_SOCKET, INIT_SEED_SIZE, 1) 
+		if (process_file(&hs, DROPBEAR_PRNGD_SOCKET, INIT_SEED_SIZE, 1)
 				!= DROPBEAR_SUCCESS) {
-			dropbear_exit("Failure reading random device %s", 
+			dropbear_exit("Failure reading random device %s",
 					DROPBEAR_PRNGD_SOCKET);
 			urandom_seeded = 1;
 		}
 #else
 		/* non-blocking random source (probably /dev/urandom) */
-		if (process_file(&hs, DROPBEAR_URANDOM_DEV, INIT_SEED_SIZE, 0) 
+		if (process_file(&hs, DROPBEAR_URANDOM_DEV, INIT_SEED_SIZE, 0)
 				!= DROPBEAR_SUCCESS) {
-			dropbear_exit("Failure reading random device %s", 
+			dropbear_exit("Failure reading random device %s",
 					DROPBEAR_URANDOM_DEV);
 			urandom_seeded = 1;
 		}
 #endif
 	} /* urandom_seeded */
+#endif /* __VMS */
 
 	/* A few other sources to fall back on. 
 	 * Add more here for other platforms */
@@ -304,9 +323,29 @@ void seedrandom() {
 	counter = 0;
 	donerandinit = 1;
 
+#ifdef __VMS
+	/* The persisted seed file is this port's only inter-connection state
+	 * (Dropbear runs inetd-mode here: no fork(), no kernel CSPRNG to lean
+	 * on the way write_urandom() below leans on Linux's /dev/urandom).
+	 * Its handling (read-mix-immediately-rewrite, under an exclusive
+	 * file lock) is therefore a hard requirement, not best-effort: a
+	 * missing or unreadable/unwritable seed file aborts startup rather
+	 * than silently running on local-jitter-only entropy. See
+	 * vms/PORTING.md section 12. */
+	if (vms_seed_from_file() != 1) {
+		dropbear_exit("Could not read/update the VMS entropy seed file "
+				"(see vms/PORTING.md section 12 - it must be created "
+				"and seeded with real entropy from the host before first use)");
+	}
+	/* Defence-in-depth on top of the seed file, not a replacement for it:
+	 * see vms/vms_random.c's own comment on why these sources are weak on
+	 * an idle single-user emulated VAX. */
+	vms_collect_jitter();
+#else
 	/* Feed it all back into /dev/urandom - this might help if Dropbear
 	 * is running from inetd and gets new state each time */
 	write_urandom();
+#endif
 }
 
 /* return len bytes of pseudo-random data */
