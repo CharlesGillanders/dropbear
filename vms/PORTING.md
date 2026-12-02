@@ -614,3 +614,65 @@ detail like this.
   notice pty-side ASTs firing - architecturally understood (per the memo), not yet built.
 - **Integrating this into Dropbear's actual session code** (replacing whatever currently
   starts a local shell) is unstarted; this section is only the standalone mechanism proof.
+
+## 15. Phase 3: async PTD$READ/WRITE with AST chaining - PROVEN (2026-12-02)
+
+**Status: working, on the real VAX.** `probes_pty/pty_probe2.c` replaces section 14's
+blocking `PTD$READW` with the real design: asynchronous `PTD$READ`, an AST completion
+routine that inspects each chunk and re-queues the next read (AST chaining - the pattern
+a real event-driven server needs, since one `PTD$READ` call returns one chunk, not the
+whole banner), and - newly tested - `PTD$WRITE` to send input back into the pty.
+`SYS$HIBER`/`SYS$WAKE` (the same pattern used in `LOGGER.C`, read for technique only - see
+section 13) let `main()` sleep between AST deliveries instead of busy-polling.
+
+**Ground rule respected by design, not just by luck:** this project never types, reads or
+sets VMS passwords (`CLAUDE.md`). The probe sends only the username (`SYSTEM`, not a
+secret) once it sees the `Username:` prompt, and the moment `Password:` appears in a
+later chunk, it stops cleanly - no further read, no write, no attempt to go further -
+exactly where `vaxctl` itself always stops. Real transcript from this session:
+
+```
+read_ast: data=[ Welcome to OpenVMS (TM) VAX Operating System, Version V7.3    ]
+read_ast: data=[Username: ]
+read_ast: saw Username: prompt - sending username via PTD$WRITE
+read_ast: PTD$WRITE queue status=%X00000001
+read_ast: data=[EM
+]                                          <- terminal echo of "SYSTEM" (tail of it)
+read_ast: data=[Password: ]
+read_ast: saw Password: prompt - stopping here (ground rule: never type/read/set VMS passwords)
+RESULT: stopped cleanly at/after the Password: boundary, as intended
+```
+
+Confirmed again (as in section 14): `PTD$DELETE` cleanly tears down the spawned
+`LOGINOUT` - `SHOW SYSTEM` after the run shows no leftover process.
+
+**`PTD$WRITE`'s real shape, confirmed working:**
+`PTD$WRITE(chan, astadr, astprm, wrtbuf, wrtbuf_len, echobuf, echobuf_len)` - 7 args, with
+`astadr=0` for a fire-and-forget write (no completion notification needed) and
+`echobuf`/`echobuf_len=0,0` to skip the "echo capture" feature `LOGGER.C`'s own usage was
+built around (see section 13 - that feature isn't relevant to this port; a plain write
+with no echo capture is simpler and is what worked here). `wrtbuf` has the same
+page-aligned `inadr`-range constraint as `PTD$READ`'s buffer.
+
+**Design pattern confirmed workable for the real session code:** one static read buffer,
+reused across chained `PTD$READ` calls (safe: VMS doesn't deliver a same-access-mode AST
+while another of the same mode is still executing, so there's no reentrancy hazard between
+one `read_ast` invocation queuing a write/next-read and a subsequent AST firing). A real
+implementation would replace the simple string-matching test logic with feeding each
+chunk into Dropbear's own SSH channel-write path, and replace `SYS$HIBER`/`SYS$WAKE` with
+the self-pipe/loopback-socket trick so a single `select()` loop notices both TCP-socket
+and pty-AST activity (still not built - see below).
+
+### What's still open (updated from section 14)
+
+- **Window size** (`IO$_SETMODE` with terminal dimensions) - not yet looked at.
+- **The self-pipe/loopback-socket trick** for a `select()` loop on the TCP socket to also
+  notice pty-side ASTs firing - architecturally understood, not yet built. This probe's
+  `SYS$HIBER`/`SYS$WAKE` stands in for it for now (fine for a single-threaded probe with
+  nothing else to wait on; not what the real multiplexed session loop needs).
+- **Integrating this into Dropbear's actual session code** (replacing whatever currently
+  starts a local shell with this pty-plus-`LOGINOUT` mechanism) is unstarted.
+- Only tested with a single pending read in flight at a time; real session code will also
+  need to think about what happens to a queued read/write if the pty is torn down (e.g. the
+  SSH channel closes) while one is still outstanding - `PTD$CANCEL` exists for this
+  (section 13) but hasn't been exercised.
