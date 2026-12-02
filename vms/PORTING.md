@@ -1,0 +1,529 @@
+# Dropbear on OpenVMS VAX 7.3: Phase 1 findings and proposed build split
+
+Branch `vms` from `DROPBEAR_2026.94`. Everything VMS-specific lives in `vms/`.
+Status: split **agreed 2026-12-02**; Phase 2 (crypto build on the VAX) in progress.
+
+## 1. Cut-down configuration: done and interop-tested
+
+`vms/localoptions.h` enables only:
+
+| | |
+| --- | --- |
+| kex | `diffie-hellman-group14-sha256` |
+| host key / signature | `rsa-sha2-256` (2048-bit) |
+| cipher | `aes128-ctr` |
+| MAC | `hmac-sha2-256` |
+| auth | public key only (VMS Username:/Password: follows on the PTY, the memo's "double login") |
+| off | curve25519, ECDSA/ECDH, Ed25519, SK keys, ChaCha20-Poly1305, GCM/CBC, SHA-1/SHA-512 MACs, sntrup761/ML-KEM, all forwarding, SFTP, MOTD |
+
+Linux build (`build-linux/`, `--enable-bundled-libtom --disable-zlib`, no utmp/wtmp/lastlog):
+`dropbear -Q kex/sig/cipher/mac` lists exactly the four algorithms. Server KEXINIT offers
+exactly those plus `kexguess2@matt.ucc.asn.au` and `kex-strict-s-v00@openssh.com`
+(Terrapin mitigation). **Stock OpenSSH 9.6p1 with no `-o` options** negotiated all four and
+logged in with an RSA key (`Authenticated … using "publickey"`, remote command ran).
+This settles the memo's assumption for OpenSSH 9.6. OpenSSH 10.x clients are still
+to be checked.
+
+Note: Dropbear's `-D` authorized_keys directory must pass its ownership check all the way
+up (no group/world-writable parents), so test keys live in `~/.vaxsim-dbtest/`, not `/tmp`.
+
+## 2. What actually gets linked (Linux link map)
+
+- **libtomcrypt: 21 modules.** aes, ctr_start/encrypt/decrypt, sha256, hmac_init/process/done,
+  hash_memory, base64 encode/decode, cipher/hash registry and lookup, crypt_argchk, zeromem.
+- **libtommath: 94 modules** (bn_*).
+- **Dropbear crypto glue:** bignum.c, rsa.c, genrsa.c, dh_groups.c, ltc_prng.c, crypto_desc.c.
+- **Dropbear core:** everything else (session, packet, kex, channels, auth, svr-*).
+
+C RTL calls per group (glibc `__*_chk` names mapped back to the plain function):
+
+| Group | RTL calls |
+| --- | --- |
+| libtommath | `memcpy` `memset` (+ 128-bit division helpers on x86-64 only) |
+| libtomcrypt | `memcmp` `strcmp` `free`; `abort` + `fprintf(stderr)` from `crypt_argchk` |
+| crypto glue | `exit` `fputs` `free` `assert` |
+| core | 122 functions (sockets, process, users, tty, syslog, time, string) |
+
+## 3. DEC C V6.4 RTL on VMS 7.3: what's missing (`probes/rtl/`)
+
+Probe: every function above declared and referenced, `CC/PREFIX_LIBRARY_ENTRIES=ALL_ENTRIES`,
+LINK, read undefined symbols. **88 present, 36 missing.**
+
+Missing, and the plan for each:
+
+| Missing | Plan |
+| --- | --- |
+| `snprintf` `vsnprintf` | **Implement in `vms/`** (bounded; security-sensitive, test hard) |
+| `strlcpy` `strlcat` | Dropbear's `compat.c` already supplies them when absent |
+| `explicit_bzero` | Use Dropbear's `m_burn` fallback (volatile loop) |
+| `getrandom` | **Replace with the memo's entropy pool** (timers, `$GETJPI`/`$GETSYI`, SHA-256, seed file seeded from the PC). Security-critical |
+| `clock_gettime` `nanosleep` | `gettimeofday`/`SYS$GETTIM`; `usleep` (present) |
+| `syslog` `openlog` | Log to a file or OPCOM from `vms/` |
+| `getaddrinfo` | Not needed in inetd mode (`-i`). Odd: `freeaddrinfo`/`getnameinfo`/`gai_strerror` *are* present; verify before relying on them |
+| `fork` `daemon` `setsid` | Not used: inetd mode under the TCP/IP auxiliary server, one process per connection |
+| `openpty` `tcgetattr` `tcsetattr` | **Replace with `PTD$CREATE` + `IO$_SETMODE`** (the memo's PTY design) |
+| `seteuid` `setegid` `setresgid` `initgroups` `getgrouplist` `getgrnam` `getspnam` `getusershell`/`setusershell`/`endusershell` `getrlimit` `setrlimit` `prctl` `syscall` `clearenv` `fexecve` `login` `logout` `logwtmp` | Unix privilege/accounting/exec plumbing: compile out under `__VMS`; v1 runs LOGINOUT on the PTY instead of switching users |
+
+## 4. Proposed build split (the "middle route")
+
+**GNU C 2.7.1** (has `long long`; 64-bit multiply inline and branch-free):
+- libtommath, built with **`MP_32BIT`** (28-bit digits, 64-bit `mp_word`) instead of the
+  memo's 16-bit digits. Fewer, larger limbs, so much faster modexp on a VAX, and the
+  inner multiply is `EMUL`.
+- The 21 libtomcrypt modules (SHA-256 keeps its native 64-bit length counter).
+
+**DEC C**: all of Dropbear (core + crypto glue) and `vms/`.
+
+What that requires (all in `vms/` or guarded by `#ifdef`, to keep merges easy):
+
+1. **Headers seen by DEC C must not mention 64-bit types.** `tomcrypt*.h` and `tommath.h`
+   declare `ulong64`/`uint64_t`/`mp_word` and some u64 APIs. Under `__DECC`: typedef the
+   64-bit types as `struct { unsigned long lo, hi; }` (same 8-byte size and layout on VAX,
+   so structs such as `hash_state` agree between compilers) and hide the u64-only API
+   declarations. Verify with a struct-layout probe (`sizeof`/`offsetof` from both compilers).
+2. **GCC modules make no C RTL calls.** Route libtomcrypt's `XMALLOC/XFREE/XMEMCPY/XMEMSET/
+   XMEMCMP/XSTRCMP` and libtommath's `MP_MALLOC/MP_FREE/…` + `memcpy/memset` to small
+   DEC C-compiled shims (`vms_memcpy` etc.); replace `crypt_argchk`'s
+   `fprintf`/`abort` with a shim. Gate: the VAX link map must show no VAXCRTL and only the
+   known gcclib arithmetic helpers.
+3. **Lowercase external names** across the boundary (gcc-vms CASE_HACK).
+4. **Endianness/alignment:** libtomcrypt `ENDIAN_NEUTRAL`, no `LTC_FAST` at first.
+
+## 5. Security flags (not papered over)
+
+- **libtommath is not constant-time.** With `MP_32BIT`, `mp_div`/`mp_mod` use 64/32 division
+  (`__udivdi3`, data-dependent timing), reachable from RSA private-key operations on secret
+  values (CRT reductions mod p, q). Mitigation confirmed in 2026.94's `src/rsa.c`: RSA
+  signing uses **both base blinding** (`s = r^-1 · ((em)·r^e)^d mod n`) **and exponent
+  blinding** (`d + b·phi(n)`). Keep both; don't "optimise" them away for VAX speed.
+  DH (group14) private exponents still go through libtommath's exptmod unblinded; check
+  which exptmod path is used for odd moduli and whether it branches on exponent bits.
+- **Randomness is the biggest risk** (no `getrandom`, emulated timers have little jitter):
+  the entropy pool and seed handling need review and testing before anything is trusted.
+- Whether VAX `EMUL`/`EDIV` timing varies with operands on real hardware is unknown; the
+  emulator can't tell us.
+
+## 6. Proposed next steps (Phase 1 → 2)
+
+1. Header boundary + struct-layout probe (GCC vs DEC C) for `hash_state`, `symmetric_key`,
+   `mp_int`.
+2. Build libtommath (`MP_32BIT`) and the 21 libtomcrypt modules with GCC on the VAX through
+   the RTL shims; run their test vectors (AES, SHA-256, HMAC; mp_exptmod against the PC).
+3. Measure DH group14 + RSA-2048 sign time on the emulator (and with `SET THROTTLE` for
+   real-hardware estimates).
+4. Only then start the DEC C side (`vms/` platform layer: snprintf, entropy, logging, PTY).
+
+## 7. Phase 2 log: boundary details as built
+
+Files (all new except two guarded header patches):
+
+| File | Role |
+| --- | --- |
+| `vms/localoptions.h` | Algorithm profile; VAX-only section sets `ENDIAN_LITTLE`, `ENDIAN_32BITWORD`, `DROPBEAR_SVR_DROP_PRIVS 0` (no `setresgid`; privileges are redesigned in Phase 3) |
+| `vms/config.h` | Hand-written config (no autoconf); grows in Phase 3 |
+| `vms/include/stdint.h` | DEC C: DEC's `<inttypes.h>` (int64 = two-longword struct) + `VMS_NO_LONG_LONG`; GCC: real `long long` types |
+| `vms/vms_gcc.h` | Forced first include for GCC modules (`/CPP_OPTIONS="-include …"`): `MP_32BIT`, `MP_NO_FILE`, libc string/memory names → `vms_*` |
+| `vms/vms_rtlshim.c` | DEC C implementations of the `vms_*` shims |
+| `vms/build_crypto.com` | DCL build: libtommath + libtomcrypt `SHA256` with GCC, the rest with DEC C → `DUA1:[DB.OBJ]CRYPTO.OLB` |
+| `vms/stage.sh`, `vms/upload.sh` | Lay out and upload sources to `DUA1:[DB...]` |
+| `vms/test/layout.c`, `crypto_test.c`, `vectors.h` | Layout probe; known-answer tests + timings (vectors from Python) |
+| `libtomcrypt/src/headers/tomcrypt_cfg.h` | **Patch (+5):** `ulong64` = two-longword struct under `__DECC && __VAX` |
+| `libtommath/tommath.h` | **Patch (+8):** `long long` API declarations inside `#ifndef VMS_NO_LONG_LONG` |
+
+Heap: Dropbear already routes libtommath to `m_malloc/m_calloc/m_realloc_ltm/m_free_ltm`
+(`tommath_class.h`) and libtomcrypt to `m_malloc…` and `m_burn` (`tomcrypt_custom.h`,
+`zeromem.c`). These are DEC C functions (`dbmalloc.c`, `dbhelpers.c`), so GCC code calls
+DEC C code, never the RTL. The test supplies stand-ins until Phase 3.
+
+**Layout probe (`vms/test/layout.*.txt`): identical under both compilers** for every
+crossing type: `ulong64`, `mp_digit`, `sha256_state` (length at 0, state at 8, curlen at
+40, buf at 44), `hash_state`, `symmetric_key`, `rijndael_key`, `symmetric_CTR`,
+`hmac_state`, `mp_int`, `ltc_cipher_descriptor`, `ltc_hash_descriptor`.
+
+Two differences found, both rules now:
+
+1. **`prng_state` differs** (DEC C 3 bytes, GCC 2 bytes). GCC 2.7.1 drops the unnamed
+   union ("unnamed struct/union that defines no instances"); DEC C keeps it (informational
+   `UNSTRUCTMEM`). Rule: **`prng_state` and any struct with an unnamed member must not
+   cross the boundary.** (Dropbear's PRNG is DEC C-side only.)
+2. **DEC C on VAX does not align struct members by default** (`ready`, a `short`, sits at
+   offset 1), whereas GCC aligns naturally. The crossing structs agree only because their
+   fields are already naturally aligned. Rule: **every new crossing struct goes through the
+   layout probe**; if one ever differs, compile the DEC C side with `/MEMBER_ALIGNMENT`
+   for that module rather than reordering library structs.
+
+External names: DEC C truncates names over 31 characters (`%CC-W-LONGEXTERN`). Only
+`mp_montgomery_calc_normalization` is affected, and it's called only inside libtommath
+(GCC↔GCC), so nothing crossing the boundary is affected.
+
+## 8. Phase 2 results (2026-12-02)
+
+**Crypto build works: 18/18 known-answer tests pass on the VAX** (`vms/test/crypto_test.vax.txt`,
+same vectors as the PC): SHA-256 (incl. multi-block / 64-bit length), HMAC-SHA256 RFC 4231,
+AES-128 FIPS-197, AES-128-CTR SP 800-38A, base64, `mp_div` 4090/2048-bit, and `mp_exptmod`
+for DH (mod p14) and RSA shapes (mod p14 and mod a random odd 2048-bit n, Montgomery path).
+
+`CRYPTO.OLB`: 116 modules: 94 libtommath (GCC), 20 libtomcrypt (DEC C), `sha256` (GCC),
+`vms_rtlshim` (DEC C). Full build ≈ 6 min on the emulator.
+
+### Build rules learned on the VAX (all encoded in `vms/build_crypto.com`)
+
+1. **DCL limits.** gcc-vms is a foreign command: each command element ≤ 255 chars
+   (`%DCL-W-TKNOVF`), and the whole command line is small (`%CLI-W-BUFOVF`). Compile from
+   the source directory with bare names, space-separated abbreviated qualifiers,
+   `/OBJ=[-.OBJ]`.
+2. **One include directory.** GCC's preprocessor can't use search-list logicals for `-I`,
+   so every header is also staged in `[DB.INC]`, used by both compilers.
+3. **Global data model.** gcc-vms emits global data as an **overlaid global psect named
+   after the variable** (VAX C model), not as a symbol. DEC C must use
+   **`/EXTERN_MODEL=COMMON_BLOCK`** to match. (`STRICT_REFDEF` fails: DEC C then wants a
+   symbol GCC never defines.)
+4. **Link every crypto object explicitly** (`CRYPTO.OPT/OPTIONS`, generated by the build).
+   The linker pulls library modules only for symbols, never psects, so a module referenced
+   only through its data (`AES_DESC`, `SHA256_DESC`, libtommath's radix/prime tables) is
+   silently omitted and its data reads as zeros. That's how the first test run failed:
+   null descriptor, then ACCVIO. libtomcrypt's `LTC_ARGCHK` caught it first.
+5. Remaining link warnings: `%LINK-W-MULPSC` (conflicting attributes) for `SHA256_DESC` and
+   `LTM_PRIME_TAB`: GCC makes `const` data psects NOWRT, DEC C's references say WRT.
+   Data is correct; to tidy later, e.g. with a linker `PSECT_ATTR=…,NOWRT` option.
+6. Overlaid psects mean two unrelated globals with the same name share storage silently
+   (FORTRAN COMMON semantics). Keep global names unique (Dropbear already prefixes).
+7. Long external names: DEC C truncates at 31; only `mp_montgomery_calc_normalization`
+   (GCC↔GCC) is affected.
+
+### Performance on the emulator (SIMH at ~17.5 M VAX instructions/s)
+
+| Operation | Time |
+| --- | --- |
+| `mp_exptmod` 2048-bit modulus, 2046-bit exponent (DH, mod p14) | 36–42 s |
+| `mp_exptmod` 2048-bit, 2112-bit exponent, mod p14 | 34.5 s |
+| `mp_exptmod` 2048-bit, 2112-bit exponent, random odd n (Montgomery; RSA sign with exponent blinding) | 33.4 s |
+| AES-128-CTR | ~125 KiB/s |
+| SHA-256 | ~194 KiB/s |
+
+**A server handshake as Dropbear does it today needs ≈ 3 such exponentiations ≈ 105 s on
+the emulator.** A real MicroVAX 3900 (≈3.8 VUPs, roughly 2–4 M instructions/s) is
+perhaps 5–9× slower: roughly 9–16 minutes. Bulk data (~75 KiB/s with AES-CTR + HMAC) is fine
+for interactive use. **Public-key performance must improve before this is usable.**
+
+### Options to speed up the handshake (for Charles to decide)
+
+| Option | Expected gain | Notes |
+| --- | --- | --- |
+| DH private exponent of 2×security bits (e.g. 512 bits) instead of full `q` (2046 bits) | ~4× on both DH ops | Standard practice (RFC 3526 §8 suggests ≥ 2× strength, i.e. ≥ 224 bits for group 14). Small VMS-only change in `kex-dh.c`. Security argument needs care: short exponents with safe primes are fine; document it. |
+| RSA signing with CRT (two 1024-bit exponentiations) | ~3–4× on the RSA op | Change in `rsa.c`; keep base blinding, adapt exponent blinding per prime; verify the signature before sending (fault-attack hygiene). |
+| MACRO-32 inner loop (comba multiply with `EMUL`/`ADWC`) | maybe 2–3× on all bignum ops | What the memo anticipated; inspect GCC's code first. |
+| Exponentiation window / Karatsuba (Dropbear disables Karatsuba/Toom) | small–moderate | Measure. |
+
+With the first two, a handshake would be roughly 2 × 9 s + 10 s ≈ 30 s on the emulator
+(≈ 3–5 min on real hardware); MACRO-32 would help further.
+
+## 9. Speed-ups 1 & 2: implemented and measured (2026-12-02)
+
+**Code changes** (branch `vms`, not yet committed):
+
+- `src/default_options.h`: two new options, both off by default (0) so the Linux/normal
+  build is unaffected.
+  - `DROPBEAR_DH_PRIV_BITS` (default 0 = Dropbear's normal full-size exponent).
+  - `DROPBEAR_RSA_CRT` (default 0 = Dropbear's normal single-exponent blinded signing).
+- `src/kex-dh.c`: when `DROPBEAR_DH_PRIV_BITS > 0`, the private exponent is drawn from
+  `(0, min(2^bits, dh_q))` instead of `(0, dh_q)`. Falls back to the full range if the
+  configured bit count is somehow larger than `dh_q` (can't happen for the shipped groups,
+  but kept safe). Pure VMS-side option; the wire protocol is unaffected (RFC 4253 doesn't
+  constrain the exponent's size, only the public value's).
+- `src/rsa.c`: new `rsa_crt_sign()`, used when `DROPBEAR_RSA_CRT` is on and the key has
+  both `p` and `q`. Keeps **both** of Dropbear's existing countermeasures: base blinding
+  (`em' = em * r^e`) and per-prime exponent blinding (`dp' = dp + b*(p-1)`, `dq' = dq +
+  b*(q-1)`, `b < 2^64`, independent per prime). Combines the two CRT halves with Garner's
+  formula, unblinds, then **verifies `s^e mod n == em` before returning** — a transient
+  fault in either half-exponentiation produces a value that fails this check and is never
+  released (the classic CRT-RSA fault attack recovers a factor of `n` from exactly the kind
+  of bad signature this check catches). Falls back to the existing single-exponent path if
+  `p`/`q` are absent.
+- `vms/localoptions.h`: sets `DROPBEAR_DH_PRIV_BITS 512` (≥ 2x RFC 3526 §8's guidance of
+  ~224 bits for group14, with margin) and `DROPBEAR_RSA_CRT 1`.
+
+**Correctness, on Linux (build-linux, stock OpenSSH 9.6p1 client, no `-o` overrides):**
+20/20 consecutive logins succeeded, each a fresh handshake (fresh DH exponent, fresh
+blinding and fault-check in `rsa_crt_sign()`). `nm` confirms both new code paths are
+compiled in (`kex-dh.o` references `mp_2expt`; `rsa.o` references `mp_submod`/`mp_invmod`
+for Garner).
+
+**Correctness and timing on the VAX** (`vms/test/speed_test.c`, mirrors `rsa_crt_sign()`
+and the DH change exactly, against a real RSA-2048 key and RFC 3526 group14; expected
+values from Python): all checks pass, **including the fault-check line itself**.
+
+| Step | Time on emulator |
+| --- | --- |
+| DH, 512-bit exponent (was 36–42s) | **9.7 s** |
+| RSA base blinding (`r^e mod n`) | 1.5 s |
+| RSA exponent setup (mod, blind) | 0.04 s |
+| RSA half-exponentiation mod p (1024-bit modulus, ~1088-bit exponent) | 5.1 s |
+| RSA half-exponentiation mod q | 5.2 s |
+| Garner + unblind | 0.14 s |
+| Fault-check verify (`s^e mod n`) | 0.34 s |
+| **RSA-CRT sign total** (was 33–35s) | **12.4 s** |
+| **Estimated handshake public-key work** (2×DH + 1×RSA sign) | **≈ 32 s** (was ≈ 105 s) |
+
+A real MicroVAX 3900 (~5–9x slower than the emulator here) would be in the rough range of
+2.5–5 minutes for the handshake's public-key work — much more tolerable, though still slow
+by modern standards. `vms/test/speed_test.vax.txt` has the full run.
+
+**Security note for Charles:** the 512-bit DH exponent and the CRT fault-check are both
+choices with a security/performance tradeoff that a reviewer should look at before this
+goes anywhere near production use, even hobbyist-production. They look sound to me, but
+"looks sound to an LLM" isn't the bar for crypto code.
+
+**Not yet done:** wiring `rsa_crt_sign()`'s actual blinding random values to Dropbear's
+`gen_random_mpint()` (the standalone speed_test uses fixed constants to avoid needing the
+full entropy pool before Phase 3) — already done correctly in the real `rsa.c` patch, just
+not exercised end-to-end in a running dropbear server on the VAX yet (that needs the full
+Phase 3 platform layer). The Linux build does exercise it for real: 20/20 logins above.
+
+## 10. Speed-up 3 (MACRO-32 inner loop): initial exploration
+
+Not started. Before writing MACRO-32:
+
+1. Get GCC's generated assembly for libtommath's hot paths on the VAX build
+   (`/MACHINE_CODE`) for `s_mp_mul_digs`/`s_mp_sqr` (the O(n²) inner loops that dominate
+   exptmod time) with `MP_32BIT` digits, and compare against the hand-rolled `EMUL`+`ADWC`
+   sequence already confirmed efficient for the 64-bit ops probe (`probes/longlong/
+   ops64.gcc271.s`).
+2. If GCC's comba/inner-product loop is already near-optimal (plausible: it's a tight
+   `EMUL`/`ADDL2`/`ADWC` sequence with no function-call overhead, similar to what MACRO-32
+   would hand-write), the gain from hand MACRO-32 may be small compared to the ~3-4x already
+   captured by CRT and the short exponent. If GCC introduces avoidable overhead (bounds
+   checks, non-unrolled loops, spills), there's room.
+3. Decide only after (1)-(2) whether a hand-written MACRO-32 `s_mp_mul_digs`/`s_mp_sqr`
+   (linked in ahead of the GCC versions) is worth the effort, given 1+2 already bring the
+   handshake to a tolerable ~30s/~3-5min range.
+
+**Done (2026-12-02):** pulled `/MACHINE_CODE` for `s_mp_mul_digs_fast` and `s_mp_sqr_fast`
+(the comba routines actually used at our sizes; `vms/test/mulfast.gcc271.s`,
+`sqrfast.gcc271.s`). Both have the same inner-loop shape. For each digit pair, GCC emits:
+
+```
+emul   a,b,#0,r0        ; signed 32x32->64 into r0:r1
+rotl   #1,a,r7 / bicl2 #-2,r7 / addl2 r3,r7   \
+rotl   #1,b,r4 / bicl2 #-2,r4 / addl2 r1,r4    > unsigned-product correction
+mull2  a,r4 / addl2 r4,r6                     /  (add b if a's top bit set,
+mull2  b,r7 / addl2 r7,r6                     \  add a if b's top bit set)
+addl2  r5,accum_lo / adwc r6,accum_hi
+```
+
+That correction turns VAX's *signed* 32x32→64 `EMUL` into an *unsigned* one — needed in
+general, since `mp_digit` is declared `uint32_t`. **But this build's libtommath uses
+`MP_28BIT`** (confirmed: `crypto_test.vax.txt` prints `MP_DIGIT_BIT=28`) — every digit is
+provably `< 2^28`, so bit 31 is always 0, the correction terms are always zero, and plain
+signed `EMUL` already gives the right 64-bit product (max `2^56`, far inside signed-63-bit
+range). GCC can't know that invariant from the C source (`mp_digit` is just `uint32_t`), so
+it pays for a correction that never does anything: **~11 instructions per inner-loop digit
+pair where 3 suffice** (`EMUL`; `ADDL2` into the low accumulator; `ADWC` into the high one).
+
+**Recommendation: worth doing, as a followup, not blocking.** A hand-written MACRO-32
+replacement for `s_mp_mul_digs_fast`/`s_mp_sqr_fast`'s inner loop, built on the
+`MP_28BIT`-is-safe invariant, should cut that loop to roughly a third of its instructions.
+The full routine also has indexing, bounds and carry-store overhead that doesn't shrink,
+so the realistic gain on `mp_exptmod` as a whole is probably **1.5-2.5x**, not 3.5x — still
+worthwhile on top of the ~3.3x already measured from speed-ups 1+2, but with more risk
+(hand-written MACRO-32 touching every multiply/square in every signature and key exchange)
+for a smaller, less certain return. Options, in order of how I'd sequence them:
+
+1. Ship speed-ups 1+2 (≈32s emulator / ≈3-5min real-hardware handshake) and move on to
+   Phase 3 (the VMS platform layer), coming back to MACRO-32 only if real-hardware timing
+   (once available) still feels too slow.
+2. Do the MACRO-32 work now, which needs: the routine written, a differential test against
+   libtommath's C version across many digit counts (not just the sizes exercised here),
+   and re-running `crypto_test.c`'s full exptmod checks plus the speed test.
+
+Awaiting Charles's call on which.
+
+## 11. Phase 3: snprintf/vsnprintf - done and verified (2026-12-02)
+
+`vms/vms_snprintf.c`: scoped to the conversions Dropbear's src/*.c actually passes through
+vsnprintf (grepped across the tree): flags `- + space 0 #`, numeric width/precision
+(no `*`), length modifiers `l`/`ll`, conversions `d i u o x X c s p %`. No floating point
+and no `*` width/precision - Dropbear's only use of either is inside `fprintf(stderr,...)`
+in the `TRACE()` macro, which compiles to nothing when `DEBUG_TRACE` is 0
+(`vms/localoptions.h`'s setting).
+
+**Two real bugs caught before they ever reached the VAX, by testing in stages on the PC
+first:**
+1. The file checked `#ifdef VMS_NO_LONG_LONG` *before* `#include`-ing the header that
+   defines that macro - always took the wrong branch. Caught by compiling the file with a
+   DEC-C-like stand-in header on the PC (passing the macro via `-D` on the command line
+   masked this, so the bug only showed up once the macro had to come from the header
+   itself, the way it really will on the VAX).
+2. Assumed DEC C's `int64_t` (for the `%lld`/`%llu`/`%llx` path) had fields `lo`/`hi`. The
+   real type, pulled from `SYS$LIBRARY:DECC$RTLDEF.TLB(INTTYPES)`, is
+   `struct { int __p1, __p2; }` - its own header comment calls it "just a placeholder until
+   the C9X work is done". Fixed to use the real field names, treating `__p1` as the low
+   32 bits and `__p2` as the high 32 bits (declaration order, matching the same low-word-
+   first convention already used and verified for `tomcrypt_cfg.h`'s VAX `ulong64`).
+
+**Verified correct, in three stages:**
+- Against the host's real `snprintf` (glibc), for every conversion Dropbear uses.
+- The DEC-C-specific two-word-struct arithmetic (negation, hi/lo split, carry across the
+  32-bit boundary), tested in isolation against a stand-in struct matching DEC C's real
+  layout, before ever touching the VAX.
+- **On the real VAX, with real DEC C** (`vms/test/snprintf_test.c`, compiled and linked
+  against `DUA1:[DB.OBJ]VMS_SNPRINTF.OBJ`): all 35 cases pass
+  (`vms/test/snprintf_test.vax.txt`), including the `%lld`/`%llu`/`%llx` cases exercising
+  DEC C's actual `int64_t` struct end to end.
+
+**Scope finding, while tracing where `%lld` is used:** grepped every literal `long long`
+declaration in Dropbear's own source. All of them are in files this build already excludes
+entirely (`curve25519.c`, `sntrup761.c`/`sntrup761_compat.h` - both disabled in
+`vms/localoptions.h`; `scp.c`/`progressmeter.c` - a separate `PROGRAMS` target, not linked
+into the `dropbear` server) or inside `TRACE2()`, which also compiles to nothing by
+default. **So nothing in the real server build currently constructs a 64-bit value to format
+at all** - the `%lld` path in `vms_snprintf.c` is verified correct and ready, but not yet
+exercised by live server code. Worth knowing if `DEBUG_TRACE` or SFTP/SCP support is ever
+turned on later.
+
+Next in Phase 3: the entropy pool (security-critical - `getrandom` is one of the 36 missing
+RTL functions), then exploring the PTY/process model (the memo's "hard part").
+
+## 12. Phase 3: entropy pool - design (in progress, 2026-12-02)
+
+**The hard constraint that shapes this:** Dropbear runs in `INETD_MODE` (one fresh VMS
+process per SSH connection, no `fork()`). `seedrandom()` runs exactly once per connection,
+in a brand-new process, with no long-lived daemon to carry state in memory between
+connections. Linux's `/dev/urandom` is a kernel-maintained CSPRNG, so Dropbear's own
+`write_urandom()` (feeding its pool back in "in case this is running from inetd") only ever
+*adds* to an already-good pool - it doesn't matter if that feedback is weak. **VMS has no
+such kernel-maintained pool. On VMS, the persisted seed file *is* the entire inter-connection
+state.** That makes its handling the most security-critical part of this feature, more so
+than exactly which jitter sources get mixed in.
+
+**Seed file handling (designed, not yet implemented):**
+1. **Read-then-immediately-rewrite**, before using the pool for anything else. Read the old
+   seed, mix it into `hashpool` (via Dropbear's own `addrandom()` - no new mixing code
+   needed), then immediately write a *new* set of bytes (drawn from the now-updated pool via
+   `genrandom()`) back to the file, before the connection does anything security-relevant.
+   This is the standard seed-file rotation pattern (systemd's `random-seed`, FreeBSD's
+   `/entropy`): even if a second connection's process reads the file before the first
+   process's rewrite completes, each still mixes in distinct VMS-side jitter on top, and
+   neither process's later output can be reconstructed from the old seed alone once it's
+   been rewritten.
+2. **Exclusive access for the whole read-mix-rewrite step.** Two inetd-spawned connections
+   arriving close together must not both read the same bytes and then both derive their
+   "new" state independently from identical material. Open the seed file DENYING all other
+   access (RMS `SHR=` / DEC C open flags) for the duration of the critical section; a second
+   connection that can't get the lock immediately waits briefly, not skips the step.
+3. **First-run requirement, stated plainly, not papered over:** on first use there is no
+   seed file, and VMS-side jitter alone (see below) is the only entropy this process has.
+   The install step MUST pre-seed this file with real entropy **from the host** (the PC,
+   which has a real OS CSPRNG) before the server is ever exposed to a network. `vaxctl`
+   is the natural place to do this (e.g. `vaxctl put` of a host-generated seed file during
+   setup) - a TODO for the harness once this lands. The code will refuse to start (hard
+   error, not a warning) if no seed file is present, rather than silently running on
+   VMS-jitter-only entropy from a cold start.
+4. **File protection:** owner (SYSTEM) read/write only, no group/world access - it is as
+   sensitive as a host key.
+
+**On-VAX jitter sources - `$GETTIM` confirmed working, `LIB$GETJPI` still being verified:**
+- **`SYS$GETTIM`** (current absolute time, 100ns units, a system quadword): confirmed
+  callable from DEC C and returns genuinely changing low-order bits between calls
+  (`probes_entropy/entropy_probe.c`, run on the VAX). This is a real, fine-grained,
+  always-available timer source, independent of whether `LIB$GETJPI` pans out.
+- **`LIB$GETJPI`** (process stats: CPU time, I/O counts, page faults - the memo's other
+  suggested source): first attempt failed at runtime with `%LIB-F-WRONUMARG, wrong number
+  of arguments` - my hand-written prototype guessed the wrong argument count/mechanism.
+  Looking up the authoritative signature before trying again, rather than guessing twice.
+- **`$GETSYI` (system-wide stats):** likely low value here specifically - this is a
+  single-user hobby VAX, not a shared multi-user system, so there's little of the
+  unpredictable *other-user* activity that made `$GETSYI`-style counters a meaningful
+  entropy source on the timesharing systems this design pattern comes from. Flagging this
+  honestly rather than claiming it as a strong source: on an otherwise-idle emulated VAX,
+  the real security work is being done by the seed file (ultimately host-sourced), not by
+  anything collected locally. Local jitter sources are a defense-in-depth addition on top
+  of that, not the primary guarantee.
+
+Next: resolve the `LIB$GETJPI` calling sequence (or drop it in favour of `$GETTIM` jitter
+alone, collected across a short loop of real work, if it turns out not to be worth the
+complexity), then implement `vms/vms_random.c` and wire the minimal `#ifdef __VMS` into
+`src/dbrandom.c`'s `seedrandom()`/`write_urandom()`.
+
+## 13. Phase 3: PTY/process model - feasibility confirmed (2026-12-02)
+
+**Status: design confirmed feasible and concrete; not yet implemented.** This was the
+memo's own "hard part" (estimated 4-6 weekends). This session's scope was to resolve
+whether it's feasible at all and find the real API, not to build it.
+
+**Do not copy `SYS$COMMON:[SYSHLP.EXAMPLES]LOGGER.C` into this port, or commit it anywhere.**
+It carries a 1989 Digital Equipment Corporation copyright with an explicit
+"may not be provided or otherwise made available to any other person" notice - the same
+category of restriction as the VMS OS media itself. It was read on the VAX for reference
+only; everything below is this port's own description of the technique, not DEC's code.
+
+### The real mechanism (confirmed on this VMS 7.3 VAX install)
+
+VMS pseudo-terminals are **not** created via `SYS$ASSIGN`/`SYS$CREATE` to a device name, and
+`PTD$CREATE` is a real routine, not the memo's guess at a name - but it's one of a small
+*facility* of `PTD$` routines (not a single call), exported by a real, present, linkable
+shareable image:
+
+- **`PTD$SERVICES_SHR`** confirmed present as a universal-symbol stub in
+  `SYS$LIBRARY:IMAGELIB.OLB` - this facility is actually installed on this system, not
+  theoretical.
+- **`SYS$LIBRARY:SYS$STARLET_C.TLB(PTDDEF)`** (already extracted, see section 12's sibling
+  work) defines the AST event-type constants (`PTD$C_SEND_XON`, `PTD$C_SEND_BELL`,
+  `PTD$C_CHAR_CHANGED`, etc.) used with `PTD$SET_EVENT_NOTIFICATION`.
+- **A real device, `FTA0:`, already exists** on this system (`SHOW DEVICE FT`: a "Terminal"
+  device, record-oriented, currently offline/`NOAVAILABLE`). It's a static placeholder,
+  not something `SET DEVICE/AVAILABLE` brings up directly - pseudo-terminals are allocated
+  dynamically by `PTD$CREATE` itself, not pre-activated by DCL.
+
+**The call sequence** (routine names, argument counts and the overall shape confirmed by
+reading the real example's call sites; exact argument meanings still need the I/O User's
+Reference Manual before coding, the same way `LIB$GETJPI`'s exact signature needed the RTL
+manual in section 12):
+
+1. **`PTD$CREATE`** - creates a pseudo-terminal pair, returns a channel (`ft_chan`) to the
+   *master* side. Called with 8 arguments in the example (channel-out, an optional PID-like
+   arg, a starting-characteristics buffer + its length, three more arguments, and a
+   caller-supplied buffer-allocation callback address) - the exact per-argument meaning of
+   several of these still needs the reference manual.
+2. **`SYS$GETDVIW(chan=ft_chan, item=DVI$_DEVNAM, ...)`** - **this is the key piece that
+   resolves "how does the slave side get connected to LOGINOUT"**: it reads back the name
+   of the *slave* terminal device VMS paired with the pty (a `_TXAn:`-style name,
+   confirmed via the standard `DVI$_DEVNAM` item code, same family already used elsewhere
+   in this project). This was the missing link going in.
+3. **`$CREPRC`** (standard, heavily documented VMS system service, not part of the PTD$
+   facility, much lower risk than 1-2) - creates the LOGINOUT process with its
+   `SYS$INPUT`/`SYS$OUTPUT` assigned to that slave device name. LOGINOUT then runs its
+   normal VMS login sequence (`Username:`/`Password:`) on it - exactly the memo's planned
+   "double login" (SSH pubkey auth, then the normal VMS prompt), with no special-casing
+   needed on the VMS side at all.
+4. **Master-side I/O**: `PTD$READ`/`PTD$WRITE`, each taking an **AST completion routine**
+   address (asynchronous, not synchronous read/write). **This sidesteps one of the memo's
+   own "assumptions to verify first" entirely**: whether DEC C's `select()` works on
+   terminal devices no longer matters for the pty side, because the idiomatic VMS pattern
+   for pty I/O was never `select()` - it's QIO+AST, the same family the memo's
+   "asynchronous QIOs with ASTs ... waking `select()` through a loopback socket" design
+   already anticipated for the terminal side. `select()` is still needed, and still
+   unquestioned, for the TCP socket side.
+5. **`PTD$SET_EVENT_NOTIFICATION`** (flow-control/char-change ASTs), **`PTD$CANCEL`**,
+   **`PTD$DELETE`** round out lifecycle and control.
+
+### What's still open before implementation
+
+- Exact argument-by-argument meaning of `PTD$CREATE` (8 args; only the shape is confirmed,
+  not each one's semantics) and of `PTD$READ`/`PTD$WRITE`'s AST completion contract - needs
+  the OpenVMS I/O User's Reference Manual (the same kind of authoritative source that
+  resolved `LIB$GETJPI` in section 12), not another read of the example.
+- Window size handling (`IO$_SETMODE` with window dimensions) - not yet looked at.
+- Whether `$CREPRC`'s privilege requirements are compatible with running Dropbear
+  unprivileged vs needing elevated privileges to create arbitrary-user processes (v1, per
+  the memo, accepts the double-login rather than switching identity directly, which should
+  keep this simpler - not yet checked against `$CREPRC`'s actual privilege-check rules).
+- The self-pipe/loopback-socket trick for waking a `select()` loop that's waiting on the
+  TCP socket when a pty AST fires (or vice versa) - architecturally straightforward, not
+  yet built.
+
+Recommended next step when this phase starts for real: get the OpenVMS I/O User's
+Reference Manual's `PTD$CREATE`/`PTD$READ`/`PTD$WRITE` sections (RTL-style per-language
+calling sequence, the same kind of page that resolved `LIB$GETJPI`), then write and test a
+minimal "create a pty, run `LOGINOUT` on it, type a VMS command through the master side"
+probe before anything SSH-shaped.
