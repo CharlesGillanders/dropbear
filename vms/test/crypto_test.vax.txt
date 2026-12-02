@@ -1,0 +1,26 @@
+vaxctl: status %X00000001 (success)
+crypto_test: libtommath MP_DIGIT_BIT=28, sizeof(mp_digit)=4
+PASS register sha256
+PASS sha256 abc
+PASS sha256 448-bit
+PASS sha256 1000 x a (multi-block, 64-bit length)
+PASS hmac-sha256 RFC 4231 TC2
+PASS register aes
+PASS aes-128 FIPS-197 C.1
+PASS aes-128-ctr SP 800-38A F.5.1
+PASS base64 foobar
+PASS p is 2048 bits
+PASS mp_div status
+PASS mp_div quotient (4090/2048 bit)
+PASS mp_div remainder
+PASS exptmod m^65537 mod p (public-key op)
+PASS exptmod status
+PASS exptmod 2^x mod p14 (DH, 2046-bit exponent)
+TIME dh_exptmod_2046bit 35.90 s
+PASS exptmod m^d mod p14 (RSA-sized, 2112-bit exponent)
+TIME rsa_sized_exptmod_2112bit_mod_p14 34.53 s
+PASS exptmod m^d mod n (random odd 2048-bit n, Montgomery)
+TIME rsa_exptmod_2112bit_mod_random_n 33.41 s
+TIME aes128ctr_256KiB 2.05 s (124.9 KiB/s)
+TIME sha256_256KiB 1.32 s (193.9 KiB/s)
+RESULT 18 passed, 0 failed

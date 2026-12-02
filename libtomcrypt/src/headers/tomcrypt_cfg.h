@@ -196,6 +196,11 @@ LTC_EXPORT int   LTC_CALL XSTRCMP(const char *s1, const char *s2);
 #ifdef _MSC_VER
    #define CONST64(n) n ## ui64
    typedef unsigned __int64 ulong64;
+#elif defined(__DECC) && defined(__VAX)
+   /* vaxsim: DEC C on VAX has no 64-bit integer type. Same size and layout as
+      gcc-vms's unsigned long long, so structures agree across the two
+      compilers; only GCC-compiled modules may do arithmetic on ulong64. */
+   typedef struct { unsigned long lo, hi; } ulong64;
 #else
    #define CONST64(n) n ## ULL
    typedef unsigned long long ulong64;
