@@ -666,13 +666,83 @@ and pty-AST activity (still not built - see below).
 ### What's still open (updated from section 14)
 
 - **Window size** (`IO$_SETMODE` with terminal dimensions) - not yet looked at.
-- **The self-pipe/loopback-socket trick** for a `select()` loop on the TCP socket to also
-  notice pty-side ASTs firing - architecturally understood, not yet built. This probe's
-  `SYS$HIBER`/`SYS$WAKE` stands in for it for now (fine for a single-threaded probe with
-  nothing else to wait on; not what the real multiplexed session loop needs).
+- ~~The self-pipe/loopback-socket trick~~ - **done, see section 16.**
 - **Integrating this into Dropbear's actual session code** (replacing whatever currently
   starts a local shell with this pty-plus-`LOGINOUT` mechanism) is unstarted.
 - Only tested with a single pending read in flight at a time; real session code will also
   need to think about what happens to a queued read/write if the pty is torn down (e.g. the
   SSH channel closes) while one is still outstanding - `PTD$CANCEL` exists for this
   (section 13) but hasn't been exercised.
+
+## 16. Phase 3: self-pipe/loopback-socket trick for select() - PROVEN (2026-12-02)
+
+**Status: working, on the real VAX.** `probes_pty/pty_probe3.c` extends section 15's
+AST-chaining mechanism with the piece Dropbear's real event loop actually needs: a way for
+a single `select()` call - the one already watching the SSH TCP socket - to also notice
+when a pty-side AST has fired, since AST delivery and `select()`'s fd-readiness model are
+otherwise unrelated mechanisms.
+
+**Mechanism:** DEC C's RTL on VMS 7.3 has no `socketpair()`/`AF_UNIX` (confirmed earlier
+via `probes/rtl/present.txt`), so the "pipe" is a loopback TCP socket pair this process
+makes to itself: bind a listening socket to `127.0.0.1:0` (ephemeral port), connect a
+second socket to it, accept - now `write_fd`/`read_fd` are a connected pair exactly like a
+Unix pipe's two ends. `read_ast()` (otherwise unchanged from section 15's `pty_probe2.c`)
+writes one byte to `write_fd` after its normal processing, in every path including the
+`Password:` stop. `main()`'s wait loop changed from `SYS$HIBER()`/`SYS$WAKE()` to a real
+`select()` on `read_fd`, draining whatever arrived and checking `stopped` each time it
+returns.
+
+**Confirmed, timed, from a real run (`RUN PTY3` output, full transcript in session log):**
+
+```
+PTD$CREATE status=%X00000001 ft_chan=240
+SYS$GETDVIW status=%X00000001 devnam='_FTA5:'
+SYS$CREPRC status=%X00000001 pid=%X00000306
+read_ast: ... data=[ Welcome to OpenVMS (TM) VAX Operating System, Version V7.3    ]
+read_ast: wrote 1 byte(s) to self-pipe
+read_ast: ... data=[Username: ]
+read_ast: sent username
+read_ast: ... data=[Password: ]
+read_ast: saw Password: prompt - stopping (ground rule)
+read_ast: wrote 1 byte(s) to self-pipe
+select() #1 returned 1 after 0 s (readfds set=1)
+  drained 1 byte(s) from self-pipe
+select() #3 returned 1 after 0 s (readfds set=1)
+  drained 3 byte(s) from self-pipe
+RESULT: 3 select() wakeups observed; stopped=1
+```
+
+`select()` returned immediately (0s, not the 15s timeout) every time the AST fired,
+including coalesced cases (bytes from two ASTs drained in one wakeup - expected and fine,
+since the self-pipe only needs to signal "something happened", not count events). Ground
+rule held: stopped the instant `Password:` appeared, same as every prior probe. `SHOW
+SYSTEM` after the run showed no leftover `LOGINOUT` process, same clean teardown as
+sections 14-15.
+
+**DCL quirk found and worked around - multi-line input via `vaxctl run`:** `LINK`ing
+against a shareable image (`SYS$LIBRARY:PTD$SERVICES_SHR.EXE`) needs `/SHARE` as an
+*options-file* keyword (`LINK PTY3,SYS$INPUT/OPT` then a continuation line
+`SYS$LIBRARY:PTD$SERVICES_SHR/SHARE`), not a DCL command-line qualifier - `LINK
+foo,bar.exe/SHARE` on one line either falls back to the default `.OBJ` type (`%LINK-F-
+OPENIN`) or reads the `.EXE` as if it were a plain object module (`%LINK-W-RECTYP`
+"illegal record type"). Getting the continuation line to `LINK`'s `SYS$INPUT` through
+`vaxctl run` needed care: `vaxctl run`'s `cmd` string is sent as one write terminated by a
+single trailing `\r` (`vaxctl/vaxctl:485`), so a plain `\n` between "lines" in the Python
+argument is sent as a literal LF byte with no intervening carriage return - DCL never sees
+it as a new input line, and the whole thing gets parsed as one garbled command. Using `\r`
+instead of `\n` between the two lines (`$'LINK ...\rSYS$LIBRARY:...\r'` in bash) fixed
+that. `LINK`'s `SYS$INPUT/OPT` read then still blocks waiting for more options lines (no
+`run` timeout fires - it's genuinely waiting on terminal input), so it needs an explicit
+end-of-file: `vaxctl send --ctrl Z` (Ctrl-Z) closes the options input and lets `LINK`
+proceed to completion. Worth remembering for any future on-VAX `LINK` against a shareable
+image via `vaxctl`.
+
+### What's still open (updated from section 15)
+
+- **Window size** (`IO$_SETMODE` with terminal dimensions) - not yet looked at.
+- **Integrating this into Dropbear's actual session code** (replacing whatever currently
+  starts a local shell with this pty-plus-`LOGINOUT` mechanism, and replacing Dropbear's
+  own main-loop `select()` call with one that also watches the self-pipe built here) is
+  unstarted - this is now the single biggest remaining piece of the PTY/process model.
+- Only tested with a single pending read in flight at a time; `PTD$CANCEL` for in-flight
+  I/O on teardown is still unexercised.
