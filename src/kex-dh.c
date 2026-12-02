@@ -44,8 +44,26 @@ struct kex_dh_param *gen_kexdh_param() {
         dropbear_exit("Diffie-Hellman error");
     }
 
+#if DROPBEAR_DH_PRIV_BITS > 0
+    /* Short exponent: 0 < dh_priv < 2^DROPBEAR_DH_PRIV_BITS (and < dh_q).
+     * See DROPBEAR_DH_PRIV_BITS in default_options.h. */
+    {
+        DEF_MP_INT(dh_lim);
+        m_mp_init(&dh_lim);
+        if (mp_2expt(&dh_lim, DROPBEAR_DH_PRIV_BITS) != MP_OKAY) {
+            dropbear_exit("Diffie-Hellman error");
+        }
+        if (mp_cmp(&dh_lim, &dh_q) == MP_GT) {
+            gen_random_mpint(&dh_q, &param->priv);
+        } else {
+            gen_random_mpint(&dh_lim, &param->priv);
+        }
+        mp_clear(&dh_lim);
+    }
+#else
     /* Generate a private portion 0 < dh_priv < dh_q */
     gen_random_mpint(&dh_q, &param->priv);
+#endif
 
     /* f = g^y mod p */
     if (mp_exptmod(&dh_g, &param->priv, &dh_p, &param->pub) != MP_OKAY) {

@@ -1,0 +1,14 @@
+vaxctl: status %X00000001 (success)
+PASS DH 2^x mod p14, 512-bit x
+TIME dh_exptmod_512bit_exponent 9.66 s
+PASS RSA-2048 CRT signature == pow(m, d, n)
+PASS RSA fault check s^e mod n == m
+TIME rsa_crt_blinding(r^e, r^-1) 1.54 s
+TIME rsa_crt_exponent_setup 0.04 s
+TIME rsa_crt_exptmod_p (1024-bit mod, ~1088-bit exp) 5.14 s
+TIME rsa_crt_exptmod_q 5.19 s
+TIME rsa_crt_garner_unblind 0.14 s
+TIME rsa_crt_verify(s^e) 0.34 s
+TIME rsa_crt_sign_total 12.39 s
+ESTIMATE server handshake public-key work = 2 x DH + RSA sign = 31.7 s
+RESULT PASS

@@ -251,6 +251,101 @@ out:
 
 #endif /* DROPBEAR_SIGNKEY_VERIFY */
 
+#if DROPBEAR_RSA_BLINDING && DROPBEAR_RSA_CRT
+/* s = em^d mod n using the Chinese Remainder Theorem: two half-size
+ * exponentiations, roughly 3-4x faster than one full-size one.
+ * Keeps base blinding (em' = em * r^e), blinds each half exponent
+ * (d mod (p-1) + b*(p-1), b < 2^64 random), and verifies s^e == em before
+ * returning, so a fault in either half can't leak a factor of n.
+ * The 2^64 bound is built with mp_2expt (no 64-bit C types needed). */
+static void rsa_crt_sign(const dropbear_rsa_key *key, const mp_int *em, mp_int *s) {
+	DEF_MP_INT(r);
+	DEF_MP_INT(rinv);
+	DEF_MP_INT(emb);
+	DEF_MP_INT(lim64);
+	DEF_MP_INT(pm1);
+	DEF_MP_INT(qm1);
+	DEF_MP_INT(dp);
+	DEF_MP_INT(dq);
+	DEF_MP_INT(b);
+	DEF_MP_INT(t);
+	DEF_MP_INT(s1);
+	DEF_MP_INT(s2);
+	DEF_MP_INT(qinv);
+	DEF_MP_INT(h);
+
+	m_mp_init_multi(&r, &rinv, &emb, &lim64, &pm1, &qm1, &dp, &dq,
+		&b, &t, &s1, &s2, &qinv, &h, NULL);
+
+	/* base blinding: emb = em * r^e mod n, rinv = r^-1 mod n */
+	gen_random_mpint(key->n, &r);
+	if (mp_exptmod(&r, key->e, key->n, &t) != MP_OKAY
+		|| mp_invmod(&r, key->n, &rinv) != MP_OKAY
+		|| mp_mulmod(em, &t, key->n, &emb) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+
+	/* blinded half exponents dp' and dq' */
+	if (mp_2expt(&lim64, 64) != MP_OKAY
+		|| mp_sub_d(key->p, 1, &pm1) != MP_OKAY
+		|| mp_sub_d(key->q, 1, &qm1) != MP_OKAY
+		|| mp_mod(key->d, &pm1, &dp) != MP_OKAY
+		|| mp_mod(key->d, &qm1, &dq) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	gen_random_mpint(&lim64, &b);
+	if (mp_mul(&b, &pm1, &t) != MP_OKAY || mp_add(&dp, &t, &dp) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+	gen_random_mpint(&lim64, &b);
+	if (mp_mul(&b, &qm1, &t) != MP_OKAY || mp_add(&dq, &t, &dq) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+
+	/* s1 = emb^dp' mod p, s2 = emb^dq' mod q */
+	if (mp_exptmod(&emb, &dp, key->p, &s1) != MP_OKAY
+		|| mp_exptmod(&emb, &dq, key->q, &s2) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+
+	/* Garner: h = q^-1 (s1 - s2) mod p, s' = s2 + h q */
+	if (mp_invmod(key->q, key->p, &qinv) != MP_OKAY
+		|| mp_submod(&s1, &s2, key->p, &t) != MP_OKAY
+		|| mp_mulmod(&t, &qinv, key->p, &h) != MP_OKAY
+		|| mp_mul(&h, key->q, &t) != MP_OKAY
+		|| mp_add(&s2, &t, &h) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+
+	/* unblind: s = s' r^-1 mod n */
+	if (mp_mulmod(&h, &rinv, key->n, s) != MP_OKAY) {
+		dropbear_exit("RSA error");
+	}
+
+	/* fault check: never release a signature that doesn't verify */
+	if (mp_exptmod(s, key->e, key->n, &t) != MP_OKAY
+		|| mp_cmp(&t, em) != MP_EQ) {
+		dropbear_exit("RSA signature check failed");
+	}
+
+	m_mp_burn(&r);
+	m_mp_burn(&rinv);
+	m_mp_burn(&emb);
+	m_mp_burn(&pm1);
+	m_mp_burn(&qm1);
+	m_mp_burn(&dp);
+	m_mp_burn(&dq);
+	m_mp_burn(&b);
+	m_mp_burn(&t);
+	m_mp_burn(&s1);
+	m_mp_burn(&s2);
+	m_mp_burn(&qinv);
+	m_mp_burn(&h);
+	mp_clear_multi(&r, &rinv, &emb, &lim64, &pm1, &qm1, &dp, &dq,
+		&b, &t, &s1, &s2, &qinv, &h, NULL);
+}
+#endif /* DROPBEAR_RSA_BLINDING && DROPBEAR_RSA_CRT */
+
 /* Sign the data presented with key, writing the signature contents
  * to the buffer */
 void buf_put_rsa_sign(buffer* buf, const dropbear_rsa_key *key, 
@@ -281,6 +376,12 @@ void buf_put_rsa_sign(buffer* buf, const dropbear_rsa_key *key,
 	/* the actual signing of the padded data */
 
 #if DROPBEAR_RSA_BLINDING
+#if DROPBEAR_RSA_CRT
+	if (key->p != NULL && key->q != NULL) {
+		rsa_crt_sign(key, &rsa_tmp1, &rsa_s);
+		goto rsa_signed;
+	}
+#endif
 	/* https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-rsa-guidance-08 */
 
 	/* With base blinding, s = (r^(-1))((em)*r^e)^d mod n */
@@ -357,6 +458,9 @@ void buf_put_rsa_sign(buffer* buf, const dropbear_rsa_key *key,
 
 #endif /* DROPBEAR_RSA_BLINDING */
 
+#if DROPBEAR_RSA_BLINDING && DROPBEAR_RSA_CRT
+rsa_signed:
+#endif
 	mp_clear_multi(&rsa_tmp1, &rsa_tmp2, &rsa_tmp3,
 		&rsa_phi_n, &rsa_b_tmp, &rsa_b_rand, &rsa_b_phi, &rsa_b_d,
 		NULL);

@@ -202,6 +202,19 @@ IMPORTANT: Some options will require "make clean" after changes */
  * recommended when space is limited. Both are fast.
  * sntrup uses ~9kB code size, mlkem uses ~34kB code size (32-bit armv7).
  */
+/* Private exponent size in bits for finite-field Diffie-Hellman (group14/16).
+ * 0 = full size: uniform in (0, q), Dropbear's normal behaviour.
+ * A shorter exponent of at least twice the group's security strength
+ * (RFC 3526 section 8; ~110-160 bits for group14, so >= 320) makes both DH
+ * exponentiations proportionally faster. Meant for very slow machines. */
+#define DROPBEAR_DH_PRIV_BITS 0
+
+/* RSA signing with the Chinese Remainder Theorem: two half-size
+ * exponentiations instead of one, roughly 3-4x faster. Keeps base and
+ * per-prime exponent blinding, and verifies each signature before use.
+ * Needs the key's p and q (falls back to the normal path otherwise). */
+#define DROPBEAR_RSA_CRT 0
+
 #define DROPBEAR_DH_GROUP14_SHA1 0
 #define DROPBEAR_DH_GROUP14_SHA256 1
 #define DROPBEAR_DH_GROUP16 0
