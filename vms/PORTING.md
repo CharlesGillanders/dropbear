@@ -1593,3 +1593,113 @@ test session must be done manually from an interactive session for now (either
 - Once fixed, re-verify the full persistent-listener startup hook across a real
   `vaxctl stop`/`start` cycle again before considering section 22 genuinely closed.
 - Everything else already listed in section 22's "Still open".
+
+## 24. Phase 3: busy-loop root-caused to the kernel, not Dropbear (2026-12-03)
+
+**Status: root cause located, not yet fixed.** Section 23 found a genuine CPU busy-loop
+when the listener runs via boot-time `SPAWN`. This section root-causes it with hard
+evidence rather than guesswork, using a technique new to this port: sampling the VAX
+CPU's own program counter and processor status while the busy-loop is actively running.
+
+### What was tried first and why it didn't work
+
+Added rate-limited `dropbear_log()` calls right after `select()` returns and right after
+a failing `accept()`, plus a self-exit after N loop iterations so the listener's
+redirected output file would actually close and become readable (it stays open/locked to
+FTP for as long as the process runs - confirmed directly: `vaxctl get` returned
+`"file currently locked by another user"` the whole time the busy-loop ran). Tried with
+N=50000 (never completed even after 11+ minutes - force-stopped) and then N=50 (also
+never completed after several more minutes) - both while CPU stayed pegged and host-level
+`/proc/<pid>/io` byte counters stayed completely flat, the same signature used to confirm
+the busy-loop existed in the first place.
+
+**The reason neither threshold was ever reached: this instrumentation never actually
+ran.** It lived in the C source *after* the `select()` call returns - but the busy-loop
+turned out to be `select()` itself never returning at all. No amount of logging placed
+after a call that never completes can fire. This is a useful negative result in its own
+right: it rules out Dropbear's own `for(;;)` loop logic (the `continue`-without-backoff
+pattern read as a plausible suspect) and points squarely at `select()`'s own kernel-mode
+implementation. This instrumentation was reverted afterward rather than committed - it
+added no diagnostic value in the end, and a forgotten self-exit threshold would be a
+dangerous footgun if the listener were ever re-enabled for real use without noticing it.
+
+### What actually worked: PC/PSL sampling
+
+While the busy-loop was running, `vaxctl sim "examine pc"` and `vaxctl sim "examine psl"`
+(SIMH's own single-command mode, already proven safe and non-disruptive earlier in this
+port - PORTING.md mentions it under "SIMH commands" in `CLAUDE.md`) were run repeatedly
+in quick succession against the live, spinning VAX:
+
+```
+PC:	9E3DFD8D
+PC:	9E3DFB40
+PC:	9E3DFB36
+PC:	9E3DFB36
+PC:	9E3DFBB4
+...
+PSL:	04C30008	CM0 TP0 FPD0 IS1 CURMOD=K PRVMOD=U IPL=3 ...
+```
+
+Two findings, both unambiguous and repeated across every sample:
+
+1. **The PC stays tightly clustered in a ~600-byte window** (`9E3DFB36`-`9E3DFD8D`) across
+   every sample - the signature of a genuine tight loop, not just "busy with real work
+   that happens to look similar on CPU time alone" (contrast with the real RSA/DH math
+   cost discussed in section 20, which would show a PC continuously advancing through a
+   much larger code region as different bignum operations execute).
+2. **`CURMOD=K PRVMOD=U` on every single sample, with no exception.** VAX addresses
+   `>= 0x80000000` are S0 (system) space; `9E3DFxxx` is deep in system space, consistent
+   with a *dynamically loaded* image (a driver, not static OS code loaded at a fixed low
+   S0 address) - almost certainly inside UCX's own driver/ACP code. `CURMOD=K` means
+   execution is genuinely in kernel mode; `PRVMOD=U` means it got there via a system call
+   or trap from Dropbear's own user-mode code (the obvious candidate being the blocking
+   `select(maxsock+1, &fds, NULL, NULL, NULL)` call) - and it never returns to user mode.
+
+**This means the busy-loop is not a Dropbear bug at all.** It's inside VMS/UCX's own
+kernel-mode implementation of whatever Dropbear's `select()` call turns into (a `$QIO` or
+similar system service), spinning there forever instead of either blocking properly or
+returning control to user mode. No amount of change to Dropbear's own C source can fix a
+loop that never leaves the kernel. The earlier working theory (section 23) - that UCX's
+`select()` support might depend on the calling process having a *real* controlling
+terminal, which a `SPAWN/INPUT=NLA0:` subprocess doesn't have at all - remains the leading
+candidate for *why* this specific execution context triggers it, but is not yet proven;
+proving it would need either VMS/UCX kernel debugging expertise and tools this project
+doesn't have, or black-box experimentation with different `SPAWN` I/O arrangements (e.g. a
+real but otherwise-unused terminal device instead of `NLA0:`) in place of `NLA0:` itself.
+
+### A genuinely separate, unrelated finding along the way
+
+While recovering from one of this investigation's many force-stop/reboot cycles, one
+fresh SIMH launch came up pinned at ~99% host CPU with the VMS console producing *no*
+output at all, not even the normal power-on self-test banner - a completely different
+symptom from the kernel busy-loop (which always let boot proceed normally up to the point
+`DROPBEAR_STARTUP.COM` ran). `log/simh-stdout.log` showed millions of lines of
+`Sockets: bind error 13 - Permission denied`, SIMH's own host-side NAT networking layer
+stuck in an unthrottled bind-retry loop - a transient, host-level condition unrelated to
+VMS, UCX, or Dropbear, that did not recur on the next plain relaunch. Worth knowing about
+if a future session sees the exact same "99% CPU, zero console output, no self-test
+banner" signature - check `log/simh-stdout.log`'s tail before assuming it's a recurrence
+of this section's kernel busy-loop, since the two look similar at the `ps`/status level
+but are completely different problems with different fixes (one is "relaunch SIMH", the
+other is still open).
+
+### Tooling fix made along the way, kept
+
+`vaxctl`'s own `get`/`put` (`lftp_run()`) crashed with a `UnicodeDecodeError` on fairly
+ordinary non-UTF8 bytes in `lftp`'s own output (seen both on a "file locked" error message
+and, separately, on normal binary FTP directory-listing-style output). Fixed by passing
+`errors="replace"` to `subprocess.run()`'s text decoding - a real latent bug independent
+of this investigation, kept as a permanent fix.
+
+### Current state (unchanged from section 23's end point)
+
+`DROPBEAR_STARTUP.COM`'s `SPAWN` line is still commented out. This section found *where*
+the bug lives (kernel-mode, inside whatever `select()` traps into) but not yet a fix.
+
+### Still open
+
+- Confirm or refute the "no controlling terminal" theory experimentally (try a real
+  terminal device instead of `NLA0:` for the spawned subprocess's input).
+- Once a fix is found: re-enable the `SPAWN`, verify a full `vaxctl stop`/`start` cycle
+  end-to-end (including a real SSH connection) before calling this genuinely done.
+- Everything else already listed in section 23's "Still open".
