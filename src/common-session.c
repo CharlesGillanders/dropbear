@@ -68,9 +68,12 @@ void common_session_init(int sock_in, int sock_out) {
 	/* Sets it to lowdelay */
 	update_channel_prio();
 
-#if !DROPBEAR_SVR_MULTIUSER
+#if !DROPBEAR_SVR_MULTIUSER && !defined(__VMS)
 	/* A sanity check to prevent an accidental configuration option
-	   leaving multiuser systems exposed */
+	   leaving multiuser systems exposed. Skipped on VMS: no getgroups()
+	   (probes/rtl/) to check with, and the Unix multiuser kernel question
+	   this guards against doesn't apply to VMS's own separate-process-per-
+	   connection + LOGINOUT identity model either way (PORTING.md section 17). */
 	{
 		int ret;
 		errno = 0;
@@ -661,8 +664,10 @@ void fill_passwd(const char* username) {
 		m_free(ses.authstate.pw_dir);
 	if (ses.authstate.pw_shell)
 		m_free(ses.authstate.pw_shell);
+#ifndef __VMS
 	if (ses.authstate.pw_passwd)
 		m_free(ses.authstate.pw_passwd);
+#endif
 
 	pw = getpwnam(username);
 	if (!pw) {
@@ -673,6 +678,11 @@ void fill_passwd(const char* username) {
 	ses.authstate.pw_name = m_strdup(pw->pw_name);
 	ses.authstate.pw_dir = m_strdup(pw->pw_dir);
 	ses.authstate.pw_shell = m_strdup(pw->pw_shell);
+#ifndef __VMS
+	/* No pw_passwd (real password hash) on VMS's own struct passwd, and
+	 * password auth is disabled anyway (DROPBEAR_SVR_PASSWORD_AUTH 0,
+	 * vms/localoptions.h - the real check happens on LOGINOUT, section 17) -
+	 * nothing on VMS ever reads ses.authstate.pw_passwd back. */
 	{
 		char *passwd_crypt = pw->pw_passwd;
 #ifdef HAVE_SHADOW_H
@@ -694,6 +704,7 @@ void fill_passwd(const char* username) {
 		}
 		ses.authstate.pw_passwd = m_strdup(passwd_crypt);
 	}
+#endif /* !__VMS */
 }
 
 /* Called when channels are modified */

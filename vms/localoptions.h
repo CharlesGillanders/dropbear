@@ -79,6 +79,14 @@
 #define DO_MOTD                      0
 #define DROPBEAR_USER_ALGO_LIST      0
 
+/* ---- process model (section 17/18): inetd only ------------------------- */
+/* No fork()/daemon()/listen()/accept() on VMS v1: one dropbear process per
+ * connection, started by the TCP/IP auxiliary server (BIND/INETD-style), the
+ * SSH socket already on stdin/stdout. This compiles out all of svr-main.c's
+ * NON_INETD_MODE path (the listening-socket/fork-per-connection daemon). */
+#define NON_INETD_MODE 0
+#define INETD_MODE 1
+
 /* ---- OpenVMS VAX only -------------------------------------------------- */
 #if defined(__VAX) || defined(__vax__) || defined(vax)
 /* libtomcrypt can't detect VAX: little-endian, 32-bit words, no LTC_FAST */
@@ -87,6 +95,11 @@
 /* No setresgid() etc. on VMS. Privilege handling is redesigned in Phase 3
    (LOGINOUT on a pseudo-terminal), so Unix privilege dropping is off. */
 #define DROPBEAR_SVR_DROP_PRIVS 0
+/* No setegid()/seteuid() either (probes/rtl/) - MULTIUSER's temporary-euid
+   dance around reading ~/.ssh/authorized_keys (svr-authpubkey.c) has no VMS
+   equivalent yet; one VMS identity per connection either way (section 17),
+   so there is no "switch euid to read this user's own file" step to do. */
+#define DROPBEAR_SVR_MULTIUSER 0
 #endif
 
 #endif

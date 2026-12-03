@@ -36,7 +36,7 @@
 #include "runopts.h"
 #include "netio.h"
 #ifdef __VMS
-#include "../vms/vms_pty.h"
+#include "vms_pty.h"
 #endif
 
 static void send_msg_channel_open_failure(unsigned int remotechan, int reason,

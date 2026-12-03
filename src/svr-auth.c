@@ -419,7 +419,18 @@ void send_msg_userauth_failure(int partial, int incrfail) {
 		if (!fuzz.fuzzing)
 #endif
 		{
+#ifdef __VMS
+			/* No nanosleep() (probes/rtl/) - usleep() is confirmed present
+			 * instead; sleep whole seconds first (usleep's own range is
+			 * only guaranteed under 1 second), then the sub-second part. */
+			time_t vms_sleep_secs = delay.tv_sec;
+			while (vms_sleep_secs-- > 0) {
+				usleep(999999);
+			}
+			usleep((unsigned int)(delay.tv_nsec / 1000));
+#else
 			while (nanosleep(&delay, &delay) == -1 && errno == EINTR) { /* Go back to sleep */ }
+#endif
 		}
 
 		ses.authstate.failcount++;
@@ -495,9 +506,15 @@ static int utmp_gid(gid_t *ret_gid) {
 /* Switch to the ses.authstate user.
  * Fails if not running as root and the user differs.
  *
- * This may be called either after authentication, or 
+ * This may be called either after authentication, or
  * after shell/command fork if DROPBEAR_SVR_DROP_PRIVS is unset.
- */
+ *
+ * Unused on VMS: both call sites are already compiled out there (this one's
+ * caller is #if DROPBEAR_SVR_DROP_PRIVS, 0 in vms/localoptions.h; the other,
+ * svr-chansession.c's execchild(), is #ifndef __VMS entirely) - VMS has no
+ * setgid()/initgroups()/setuid() (probes/rtl/) to call anyway; LOGINOUT
+ * establishes the real identity instead (PORTING.md section 17). */
+#ifndef __VMS
 void svr_switch_user(void) {
 	assert(ses.authstate.authdone);
 
@@ -543,6 +560,7 @@ void svr_switch_user(void) {
 		}
 	}
 }
+#endif /* !__VMS */
 
 void svr_raise_gid_utmp(void) {
 #if DROPBEAR_SVR_DROP_PRIVS

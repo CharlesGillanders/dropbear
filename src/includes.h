@@ -29,30 +29,44 @@
 #include "debug.h"
 
 #include <sys/types.h>
+#ifndef __VMS
 #include <sys/ioctl.h>
 #include <sys/param.h> /* required for BSD4_4 define */
+#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-#include <sys/un.h>
-#include <sys/wait.h>
-#include <sys/resource.h>
+#ifndef __VMS
+#include <sys/un.h> /* AF_UNIX: no such thing on VMS - see vms/vms_pty.c's
+                        loopback-socket self-pipe, PORTING.md section 16 */
+#include <sys/wait.h> /* no fork()/waitpid() on VMS - see svr-chansession.c's
+                          sesscheckclose() VMS branch, PORTING.md section 17 */
+#include <sys/resource.h> /* getrlimit/setrlimit: confirmed missing, probes/rtl/ */
+#endif
 
 #include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifndef __VMS
 #include <grp.h>
+#endif
 #include <limits.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
-#include <termios.h>
+#ifndef __VMS
+#include <termios.h> /* replaced by PTD$CREATE+IO$_SETMODE, see vms/vms_pty.c */
+#endif
 #include <unistd.h>
-#include <syslog.h>
+#ifndef __VMS
+#include <syslog.h> /* confirmed missing, probes/rtl/ - plan: log to a file/OPCOM */
+#endif
 #include <netdb.h>
 #include <stdarg.h>
+#ifndef __VMS
 #include <dirent.h>
+#endif
 #include <time.h>
 #include <setjmp.h>
 #include <assert.h>
@@ -85,7 +99,9 @@
 #include <netinet/in_systm.h>
 #endif
 
-#include <netinet/ip.h>
+#ifndef __VMS
+#include <netinet/ip.h> /* only IP_TOS/IPTOS_* (netio.c, self-gated with #ifdef IP_TOS) */
+#endif
 
 #ifdef HAVE_NETINET_TCP_H
 #include <netinet/tcp.h>
@@ -139,10 +155,13 @@
 #include <sys/endian.h>
 #endif
 
-#ifdef BUNDLED_LIBTOM
+#if defined(BUNDLED_LIBTOM) && !defined(__VMS)
 #include "../libtomcrypt/src/headers/tomcrypt.h"
 #include "../libtommath/tommath.h"
 #else
+/* On VMS both headers are flattened into the one /INCLUDE directory DEC C's
+ * preprocessor can use (see vms/stage.sh) - the quoted relative path above
+ * can't be resolved there, so look them up by bare name instead. */
 #include <tomcrypt.h>
 #include <tommath.h>
 #endif
@@ -216,6 +235,10 @@ extern char** environ;
 #else
 #define static_assert(condition, message)
 #endif
+#endif
+
+#ifdef __VMS
+#include "vms_compat.h"
 #endif
 
 #endif /* DROPBEAR_INCLUDES_H_ */

@@ -237,7 +237,10 @@ struct dropbear_progress_connection *connect_remote(const char* remotehost, cons
 }
 
 
-/* Connect to stream local socket. */
+/* Connect to stream local socket. Only called from svr-streamfwd.c, which
+ * isn't built on VMS (DROPBEAR_SVR_*STREAMFWD 0, vms/localoptions.h) - and
+ * no AF_UNIX/struct sockaddr_un on VMS anyway (probes/rtl/, src/includes.h). */
+#ifndef __VMS
 struct dropbear_progress_connection *connect_streamlocal(const char* localpath,
 	connect_callback cb, void* cb_data, enum dropbear_prio prio)
 {
@@ -287,6 +290,7 @@ struct dropbear_progress_connection *connect_streamlocal(const char* localpath,
 
 	return c;
 }
+#endif /* !__VMS */
 
 void remove_connect_pending() {
 	while (ses.conn_pending.first) {

@@ -38,7 +38,7 @@
 #include "runopts.h"
 #include "auth.h"
 #ifdef __VMS
-#include "../vms/vms_pty.h"
+#include "vms_pty.h"
 #endif
 
 /* Handles sessions (either shells or programs) requested by the client */
@@ -343,6 +343,15 @@ static void cleanupchansess(const struct Channel *channel) {
 	m_free(chansess->original_command);
 
 	if (chansess->tty) {
+#ifdef __VMS
+		/* No utmp/wtmp on VMS, so no login_logout() equivalent (known
+		 * limitation - see PORTING.md section 18). vms_pty_close() is the
+		 * one place the PTD$ handle sessionpty() created gets released. */
+		if (chansess->vms_pty) {
+			vms_pty_close(chansess->vms_pty);
+			chansess->vms_pty = NULL;
+		}
+#else
 		/* write the utmp/wtmp login record */
 		li = chansess_login_alloc(chansess);
 
@@ -353,6 +362,7 @@ static void cleanupchansess(const struct Channel *channel) {
 		login_free_entry(li);
 
 		pty_release(chansess->tty);
+#endif
 		m_free(chansess->tty);
 	}
 

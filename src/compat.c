@@ -280,8 +280,12 @@ static char **initshells() {
 
 #endif /* HAVE_GETUSERSHELL */
 
-/* libcrux uses glibc's htole64 etc */
-#if !(defined(HAVE_HTOLE64) || defined(HAVE_DECL_HTOLE64))
+/* libcrux (mlkem768/sntrup761 - both disabled in vms/localoptions.h, not
+ * built on VMS at all) uses glibc's htole64 etc. Unneeded on VMS, and
+ * STORE64L/STORE32L (libtomcrypt) assume a real integer uint64_t/uint32_t -
+ * DEC C's is a two-longword struct (vms/include/stdint.h), which breaks
+ * them, so this whole fallback is skipped under __VMS rather than fixed. */
+#if !(defined(HAVE_HTOLE64) || defined(HAVE_DECL_HTOLE64) || defined(__VMS))
 
 uint64_t htole64(uint64_t inp) {
 	union {

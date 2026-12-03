@@ -658,6 +658,7 @@ void setnonblocking(int fd) {
 }
 
 void disallow_core() {
+#ifndef __VMS
 	struct rlimit lim = {0};
 	if (getrlimit(RLIMIT_CORE, &lim) < 0) {
 		TRACE(("getrlimit(RLIMIT_CORE) failed"));
@@ -666,6 +667,10 @@ void disallow_core() {
 	if (setrlimit(RLIMIT_CORE, &lim) < 0) {
 		TRACE(("setrlimit(RLIMIT_CORE) failed"));
 	}
+#endif
+	/* No setrlimit()/RLIMIT_CORE on VMS (probes/rtl/) - VMS's own equivalent
+	 * (process dump files) isn't wired up; not a correctness issue, just an
+	 * open item (PORTING.md section 18). */
 }
 
 /* Returns DROPBEAR_SUCCESS or DROPBEAR_FAILURE, with the result in *val */

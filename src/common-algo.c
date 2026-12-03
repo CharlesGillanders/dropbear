@@ -297,10 +297,14 @@ static const struct dropbear_kem_desc sntrup761_desc = {
 static const struct dropbear_kex kex_sntrup761 = {DROPBEAR_KEX_PQHYBRID, NULL, 0, &sntrup761_desc, &sha512_desc };
 #endif
 
-/* For sntrup761 */
+/* For sntrup761 - unused if disabled (vms/localoptions.h), and DEC C's
+ * int64_t (vms/include/stdint.h, a two-int struct) can't be scalar-
+ * initialized with "= 0" anyway (DEC C: "STRUCTBRACE"). */
+#if DROPBEAR_SNTRUP761
 volatile int16_t crypto_int16_optblocker = 0;
 volatile int32_t crypto_int32_optblocker = 0;
 volatile int64_t crypto_int64_optblocker = 0;
+#endif
 
 
 /* data == NULL for non-kex algorithm identifiers */

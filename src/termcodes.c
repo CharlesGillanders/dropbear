@@ -25,6 +25,16 @@
 #include "includes.h"
 #include "termcodes.h"
 
+#ifdef __VMS
+/* Every entry below is a termios.h flag/control-char constant (VINTR, CS7,
+ * ICANON, ...) - none exist on VMS (no termios, src/includes.h), and the
+ * only reader, svr-chansession.c's get_termmodes(), already skips the
+ * switch that would look any of them up under __VMS (IO$_SETMODE isn't
+ * wired up yet - PORTING.md section 17/18's open items). The array still
+ * has to exist and be indexable (get_termmodes() takes its address either
+ * way, to keep packet framing in sync), so every entry is just {0, 0}. */
+const struct TermCode termcodes[MAX_TERMCODE+1] = { {0, 0} };
+#else
 const struct TermCode termcodes[MAX_TERMCODE+1] = {
 
 		{0, 0}, /* TTY_OP_END */
@@ -211,3 +221,4 @@ const struct TermCode termcodes[MAX_TERMCODE+1] = {
 		{PARODD, TERMCODE_CONTROL}
 		/* 94 */
 };
+#endif /* __VMS */

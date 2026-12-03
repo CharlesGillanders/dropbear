@@ -47,6 +47,30 @@ static void svr_algos_initialise(void);
 
 struct serversession svr_ses; /* GLOBAL */
 
+#ifdef __VMS
+/* The real implementation (svr-forward.c) isn't built on VMS - all
+ * forwarding is disabled (vms/localoptions.h) and svr-forward.c has its own
+ * Unix-only dependencies this port hasn't looked at. SSH_MSG_GLOBAL_REQUEST
+ * still has to be dispatched to *something* (the client can send one
+ * regardless of what the server advertises), so this consumes the payload
+ * for framing and replies failure, matching what svr-forward.c's own
+ * disabled-feature branches already do. */
+void svr_recv_msg_global_request(void) {
+	char *reqname = NULL;
+	unsigned int namelen;
+	unsigned int wantreply;
+
+	reqname = buf_getstring(ses.payload, &namelen);
+	wantreply = buf_getbool(ses.payload);
+	m_free(reqname);
+
+	if (wantreply) {
+		buf_putbyte(ses.writepayload, SSH_MSG_REQUEST_FAILURE);
+		encrypt_packet();
+	}
+}
+#endif
+
 static const packettype svr_packettypes[] = {
 	{SSH_MSG_CHANNEL_DATA, recv_msg_channel_data},
 	{SSH_MSG_CHANNEL_WINDOW_ADJUST, recv_msg_channel_window_adjust},

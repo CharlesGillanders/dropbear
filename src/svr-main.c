@@ -117,7 +117,12 @@ static void main_inetd() {
 		/* Don't check the return value - it may just fail since inetd has
 		 * already done setsid() after forking (xinetd on Darwin appears to do
 		 * this */
+#ifndef __VMS
 		setsid();
+#endif
+		/* No setsid()/process groups on VMS (probes/rtl/) - SYS$CREPRC's
+		 * own process is independent of ours regardless (PORTING.md
+		 * section 17), so there's nothing to detach from here either. */
 	}
 
 	/* -1 for childpipe in the inetd case is discarded */

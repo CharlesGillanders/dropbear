@@ -308,7 +308,11 @@ struct clientsession {
 	cli_state state; /* Used to progress auth/channelsession etc */
 
 	int tty_raw_mode; /* Whether we're in raw mode (and have to clean up) */
+#ifndef __VMS
+	/* client-only (cli-chansession.c) - no termios on VMS, and this whole
+	 * struct is otherwise unused there (no client build on VMS, section 18) */
 	struct termios saved_tio;
+#endif
 	int stdincopy;
 	int stdinflags;
 	int stdoutcopy;

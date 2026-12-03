@@ -851,3 +851,227 @@ before claiming an actual VAX SSH login works end to end.
   - Window size / `IO$_SETMODE`.
   - Non-pty command execution (`noptycommand`).
   - **The actual on-VAX build/link of the full server** - the big one.
+
+## 18. Phase 3: the full server, built and linked on the real VAX (2026-12-03)
+
+**The big one from section 17 is done.** `DUA1:[DB.OBJ]DROPBEAR.EXE` exists, built entirely
+from DEC C compiles of the real source tree on the actual VAX (not cross-compiled, not
+simulated) - 44 modules (the trimmed Dropbear core/server set below, plus `vms_pty.c`,
+`vms_random.c`, `vms_snprintf.c`), linked against `CRYPTO.OLB`'s object set (section 8) and
+`SYS$LIBRARY:PTD$SERVICES_SHR`. It **runs**: `DROPBEAR` (no args) correctly refuses with
+"Compiled without normal mode, can't run without -i" (confirms `NON_INETD_MODE 0`/
+`INETD_MODE 1` took); `DROPBEAR -i` parses the flag, tries to load its host key, and fails
+cleanly with "Failed loading /etc/dropbear/dropbear_rsa_host_key" / "No hostkeys available"
+- real application logic, reached and exercised, not a crash. No host key has been
+generated yet and no TCP/IP auxiliary-server (inetd-equivalent) entry points a real SSH
+connection at it - an actual client login is the next milestone, not yet attempted.
+
+**Build infrastructure, mirroring Phase 2's pattern exactly:**
+
+- `vms/lists/dropbear_server.txt`: the trimmed file list (below), one path per line,
+  `src/NAME.c` or `vms/NAME.c`.
+- `vms/stage_server.sh`: run after `stage.sh`, adds every `src/*.h` header (flat, same
+  `/INCLUDE` reasoning as Phase 2) and the server `.c` files to the existing stage tree.
+- `vms/build_server.com`: `@BUILD_SERVER` compiles the whole list with DEC C; `@BUILD_SERVER
+  ONE file.C` compiles one module (used throughout, to get fast single-file feedback loops
+  instead of waiting through the whole list each time); `@BUILD_SERVER LINK` links
+  `DROPBEAR.EXE`. All DEC C (unlike Phase 2, nothing here needs GCC's 64-bit arithmetic).
+
+**The trimmed file list - what a Unix build's `Makefile` would call `COMMONOBJS +
+CLISVROBJS + SVROBJS`, cut down by what `vms/localoptions.h` already disables (DSS, ECDSA/
+Ed25519/SK keys, curve25519, ChaCha20-Poly1305/GCM, sntrup761/ML-KEM, PAM, all forwarding,
+SFTP) and two more findings from this pass:**
+- `sshpty.c` - entirely unused on VMS. Every one of its functions (`pty_allocate`,
+  `pty_release`, `pty_setowner`, `pty_make_controlling_tty`, `pty_change_window_size`) only
+  has call sites inside code already `#ifndef __VMS`'d out in section 17 (the Unix
+  `ptycommand()`/`execchild()`) or `#ifdef __VMS`'d around (`sessionwinchange()`). Compiling
+  it anyway hit real gaps (`grp.h`'s `gr_gid`, `TIOCSWINSZ`, termios flag constants) for code
+  that would never run - excluding the file outright was simpler and more honest than faking
+  values nothing reads.
+- `connect_streamlocal()` (`netio.c`) - `#ifndef __VMS`'d out in place (file stays, this one
+  function doesn't): its only caller is `svr-streamfwd.c` (not built - stream forwarding
+  disabled), and it needs `struct sockaddr_un`/`AF_UNIX`, confirmed absent on this VAX's
+  TCP/IP stack back in section 16.
+
+```
+src/dbutil.c        src/buffer.c         src/dbhelpers.c      src/bignum.c
+src/signkey.c       src/rsa.c            src/dbrandom.c       src/queue.c
+src/atomicio.c      src/compat.c         src/fake-rfc2553.c   src/ltc_prng.c
+src/crypto_desc.c   src/dbmalloc.c       src/dbctype.c        src/gensignkey.c
+src/genrsa.c        src/common-session.c src/packet.c         src/common-algo.c
+src/common-kex.c    src/common-channel.c src/common-chansession.c src/termcodes.c
+src/loginrec.c      src/listener.c       src/process-packet.c src/dh_groups.c
+src/common-runopts.c src/circbuffer.c    src/list.c           src/netio.c
+src/kex-dh.c        src/svr-kex.c        src/svr-auth.c        src/svr-authpubkey.c
+src/svr-session.c   src/svr-service.c    src/svr-chansession.c src/svr-runopts.c
+src/svr-main.c      vms/vms_pty.c        vms/vms_random.c      vms/vms_snprintf.c
+```
+
+**New: `NON_INETD_MODE 0` / `INETD_MODE 1` (`vms/localoptions.h`).** Matches the plan from
+section 3 ("`fork daemon setsid`: Not used: inetd mode under the TCP/IP auxiliary server,
+one process per connection") - this compiles every listening-socket/`fork()`-per-connection
+code path out of `svr-main.c` entirely (`#if NON_INETD_MODE`, lines 86-411 in the upstream
+source), which is also what made the undefined-`setsid`/`fork` link errors this pass hit
+small and few: only `main_inetd()`'s own `setsid()` call (xinetd-compatibility best-effort,
+return value already ignored) needed an `#ifndef __VMS`.
+
+**New: `DROPBEAR_SVR_MULTIUSER 0` (`vms/localoptions.h`).** Default is 1; it drives a
+temporary-`seteuid()`/`setegid()` dance in `svr-authpubkey.c`'s `checkpubkey()` (dropping to
+the authenticating user's identity just to read their own `~/.ssh/authorized_keys` safely)
+that has no VMS equivalent (`seteuid`/`setegid` confirmed missing, section 3) and no reason
+to exist on VMS's model anyway - one SSH connection is one VMS identity for its whole
+lifetime (section 17), established on the pty by LOGINOUT, not switched into mid-connection
+by Dropbear itself. `common-session.c` has its own sanity check *against* `MULTIUSER 0`
+(verifying the kernel really is non-multiuser, via `getgroups(0,NULL)` returning `ENOSYS`) -
+skipped under `__VMS` too, since there's no `getgroups()` to ask and no Unix kernel privilege
+question to sanity-check in the first place.
+
+**`vms/vms_compat.h`, extended this pass** (small C-level gaps DEC C's own headers leave,
+pulled in once from `src/includes.h`): `struct timespec` (`tv_sec`/`tv_nsec` only - no
+`clock_gettime()` either, `gettime_wrapper()` already falls back to `gettimeofday()`),
+`suseconds_t`, `socklen_t` (`typedef int` - this old TCP/IP stack predates the POSIX type),
+`O_NOFOLLOW` (`0` - no symlinks on ODS-2 to protect against anyway), `TCP_NODELAY` (`1` -
+**unverified against this VAX's own headers**, just the value every other sockets stack
+this port has checked uses; `netio.c`'s `set_sock_nodelay()` already ignores `setsockopt()`'s
+return value, so a wrong guess here degrades silently rather than failing loudly - worth
+confirming for real once there's a session to measure, not a correctness/security risk
+either way), `snprintf`/`vsnprintf` prototypes (**bug fixed this pass**: originally declared
+as `vms_snprintf`/`vms_vsnprintf` with `#define snprintf vms_snprintf` macros, but
+`vms/vms_snprintf.c` actually names its functions plainly `snprintf`/`vsnprintf` - the
+mismatch compiled fine everywhere (just suppressed an "implicit declaration" warning) and
+only broke at the very last step, `LINK` reporting `VMS_SNPRINTF`/`VMS_VSNPRINTF` undefined
+in every module that had called the "renamed" version). Also added and then *removed* a
+`LOG_PID`/`LOG_AUTHPRIV` pair (DEC C's own headers already define one of them differently -
+`MACROREDEF` - and both were dead anyway once `DISABLE_SYSLOG` compiled out their one call
+site, `dbutil.c`'s `startsyslog()`).
+
+**Scalar fixes, one real bug class each, all `#ifdef __VMS` in shared files:**
+- `rsa.c`'s exponent-blinding countermeasure needs `UINT64_MAX` as a real value to seed a
+  64-bit random blind. DEC C's `uint64_t` (section 4's two-longword struct, real field names
+  `__p1`/`__p2` from `DECC$RTLDEF.TLB`, confirmed in section 8's snprintf work) has no way to
+  write that as a literal the way the GCC branch's `#define` does - a `static const uint64_t`
+  with both words `-1` (all bits set) stands in for the macro instead (`vms_compat.h`).
+- `common-algo.c`'s `crypto_int16/32/64_optblocker` (sntrup761-only, disabled) scalar-
+  initializes the `int64_t` one with `= 0` - same two-longword-struct problem, one line,
+  `#if DROPBEAR_SNTRUP761` around all three (unused either way once guarded).
+- `session.h`'s `struct clientsession.saved_tio` (`struct termios`, client-only,
+  `cli-chansession.c` - no client build on VMS at all) and `termcodes.c`'s `termcodes[]` table
+  (every entry a termios flag/control-char constant - `VINTR`, `CS7`, `ICANON`, ... all
+  undeclared without `<termios.h>`) both only matter to code this port already skips under
+  `__VMS` (section 17's `get_termmodes()` switch, and the client). `termcodes[]` still has to
+  exist and be indexable either way (the lookup itself isn't skipped, just unused once
+  found) - replaced with one `{0, 0}` entry under `__VMS` rather than threading `#ifdef`
+  around 90-odd individual table rows.
+- `dbutil.c`'s `disallow_core()` (`setrlimit(RLIMIT_CORE, ...)` - no `getrlimit`/`setrlimit`
+  on VMS, section 3) and `svr-auth.c`'s `svr_switch_user()` (`setgid`/`initgroups`/`setuid` -
+  dead code on VMS even before this pass, see `DROPBEAR_SVR_MULTIUSER` above: both of its
+  call sites were already compiled out, it just hadn't been given its own `#ifndef __VMS`
+  yet) both become VMS no-ops/excluded entirely - known limitations, not correctness bugs
+  (VMS has no process-dump-on-crash setting to disable in the first place; no privilege to
+  switch either, LOGINOUT already did that on the pty).
+- `svr-auth.c`'s auth-failure delay (timing-attack/user-enumeration mitigation) used
+  `nanosleep()` (missing, section 3) - replaced under `__VMS` with a loop of confirmed-present
+  `usleep()` calls (whole seconds first, since `usleep()`'s own guaranteed range is under one
+  second, then the sub-second remainder) - same delay, different primitive, no weakening of
+  the countermeasure itself.
+- `svr-session.c`'s message-dispatch table unconditionally references
+  `svr_recv_msg_global_request` (real implementation in `svr-forward.c`, not built - all
+  forwarding disabled). Added a VMS-only stub right in `svr-session.c`: consumes the request
+  name/want-reply payload (packet framing) and replies `SSH_MSG_REQUEST_FAILURE` if a reply
+  was wanted, same as what `svr-forward.c`'s own disabled-feature branches already do for
+  every individual forwarding type.
+
+**Two real VMS/DCL mechanics, not C-level at all:**
+- **Quoted relative `#include`s don't resolve on VMS.** `src/includes.h`'s
+  `#include "../libtomcrypt/src/headers/tomcrypt.h"` (under `BUNDLED_LIBTOM`, always set) and
+  `svr-chansession.c`/`common-channel.c`'s `#include "../vms/vms_pty.h"` (section 17) both hit
+  `%CC-F-NOINCLFILEF` with the literal relative-path string as the "file not found" name -
+  DEC C's quoted-include search doesn't retry a failed relative path by basename against
+  `/INCLUDE`. Fixed in `includes.h` by using plain `<tomcrypt.h>`/`<tommath.h>` under
+  `__VMS` (both already flattened into `DUA1:[DB.INC]` by `stage.sh` for Phase 2) and in the
+  two `vms_pty.h` includes by just dropping the `../vms/` prefix (`"vms_pty.h"`, same
+  flattening) - neither line is ever reached on Linux (`#ifdef __VMS`/already-VMS-only files),
+  so nothing to keep in sync there.
+- **A wildcard or a named options file can't go inside a `SYS$INPUT/OPT` options stream.**
+  Tried `LINK/EXE=... SYS$INPUT/OPT` with `*.OBJ` as the first data line (`LINK-F-OPTSYNERR`,
+  "no wildcard permitted" from the underlying `LIB$` call) and then, after switching the
+  primary objects to a real command-line argument, tried referencing `CRYPTO.OPT` *from
+  inside* that same `SYS$INPUT` stream as a `filename/OPT` data line (`OPTSYNERR` again, on
+  exactly that line, regardless of `/OPT` vs `/OPTIONS` spelling). Final working shape, closer
+  to `build_crypto.com`'s own already-proven pattern: every file-based option
+  (`SERVER.OPT`, `CRYPTO.OPT`) goes directly on the `LINK` command line; `SYS$INPUT/OPT`
+  carries only the plain shareable-image/library lines (`PTD$SERVICES_SHR/SHARE`,
+  `GCCLIB.OLB/LIBRARY`) it already worked for. `SERVER.OPT` itself is generated at `LINK`
+  time from `vms/lists/dropbear_server.txt`'s basenames (DCL `OPEN/READ` + `F$LOCATE`/
+  `F$EXTRACT`) rather than a bare `*.OBJ` wildcard, because `DUA1:[DB.OBJ]` is one flat
+  directory shared with every Phase 2 crypto object - a wildcard there would double up with
+  `CRYPTO.OPT`'s own explicit list and `LINK` would reject the duplicate symbols.
+
+**`/EXTERN=COMMON` added to `BUILD_SERVER`'s `CC` invocation** (matching `build_crypto.com`'s
+DEC C modules, section 4's "DEC C must use the same model or it can't see GCC's data"):
+without it, `CRYPTO_DESC.OBJ`/`RSA.OBJ`/etc (which reference `aes_desc`/`sha256_desc`'s
+*data*, compiled under the default extern model) disagreed with `SHA256.OBJ`/`AES.OBJ`
+(GCC, `/EXTERN_MODEL=COMMON_BLOCK`) on those same globals' psect attributes - `LINK-W-
+NUDFSYMS` (undefined `AES_DESC`/`SHA256_DESC`) the first time, `LINK-W-MULPSC` ("conflicting
+attributes", now just a merged-psect warning, not a failure) once the model matched.
+
+**Severity bug in `BUILD_SERVER`'s own pass/fail bookkeeping, fixed mid-pass:** DCL's plain
+`IF $STATUS` only passes severities Success(1)/Information(3) - a compiler **Warning**(0) on
+an otherwise-clean compile (a macro redefinition, a signed/unsigned pointer mismatch) or a
+clean `LINK` with only `MULPSC`/`WRNERS` warnings both read as "unsuccessful" to that test,
+even though a real `.OBJ`/`.EXE` was produced. Every pass/fail check in `BUILD_SERVER.COM`
+(`compile_one` and the `LINK` step) now masks `$STATUS` to its 3-bit severity field and only
+counts Error(2)/Severe(4) as failures - confirmed against `DROPBEAR.EXE` actually existing
+(`DIRECTORY`) the first time `LINK` itself hit this.
+
+**Two DCL loop bugs in `BUILD_SERVER.COM` itself, caught by comparing "files compiled" to
+the file list's own length, not by any error message** (both loops *appeared* to finish
+successfully - zero failures reported - while silently skipping files):
+- `do_vms`'s `f$search("DUA1:[DB.VMS]VMS_PTY.C,DUA1:[DB.VMS]VMS_SNPRINTF.C", 2)` never
+  actually matched either file - `f$search`'s iterative/context-based repeated-call behaviour
+  is for walking a *wildcard* spec, not a literal comma-separated list of exact filenames.
+  The loop's `f .eqs. ""` check hit true on the very first call and fell straight through to
+  the summary, so neither file was ever compiled - invisible until `LINK` reported
+  `VMS_PTY`/`VMS_SNPRINTF`-prefixed symbols as undefined ("file not found" opening
+  `VMS_PTY.OBJ`, since the `.OBJ` had simply never been produced). Fixed by calling
+  `compile_one` on each exact filename directly, no search loop needed for just two files.
+- A stale `SSHPTY.C`/`.OBJ` from before this pass's own file-list edit (`sshpty.c` excluded,
+  above) was still sitting in `DUA1:[DB.SRC]` from an earlier upload - `do_src`'s
+  `f$search("DUA1:[DB.SRC]*.C", 1)` wildcard (correctly) picked it up anyway and recompiled
+  it, failing on the same `gr_gid`/`TIOCSWINSZ` gaps the file was excluded *for*. `upload.sh`
+  only ever adds files, never removes ones no longer in the local stage - a reminder that
+  removing a file from `vms/lists/*.txt` needs an explicit `DELETE` on the VAX side too, not
+  just a re-stage/re-upload.
+
+**Verification done:** `build-linux` rebuilt clean after every edit in this pass (all
+`#ifdef __VMS`/VMS-only new files, so the non-VMS build's object code is unaffected) -
+`make dropbear` succeeds with only the same pre-existing unrelated warnings as every earlier
+phase. On the real VAX: all 44 files compile with zero errors (`BUILD_SERVER`), `LINK`
+produces `DROPBEAR.EXE` (confirmed to exist via `DIRECTORY`, since `LINK`'s own warning-level
+exit status needed the severity fix above to read as success), and the binary **runs** -
+both the no-args refusal and the `-i`-with-no-hostkey failure are exactly the messages the
+real Dropbear source produces for those conditions, reached by walking through
+`main()`/argument parsing/host-key loading on real VAX hardware for the first time.
+
+**Verification *not* done, and the honest scope of this pass:** no SSH client has connected
+to this binary, because nothing points real inbound traffic at it yet - no host key exists
+(`dropbearkey`/`dropbear -R` not yet run) and no TCP/IP Services auxiliary-server entry
+(the VMS inetd equivalent the `INETD_MODE` design in section 3 assumes) has been configured
+to spawn `DROPBEAR -i` with a connection's socket on `SYS$INPUT`/`SYS$OUTPUT`. That - host
+key generation, the auxiliary-server entry, and a real `ssh`/`dropbear` client login - is the
+next milestone, and is where the open items below (window size, real exit status, non-pty
+exec, the write-retry busy loop) would first become visible/testable rather than just
+theoretical.
+
+**Also still open, carried over or newly found this pass:**
+- `PTD$CANCEL` for in-flight read/write cancellation on teardown (section 16/17).
+- The write-retry busy-loop inefficiency (section 17).
+- Real (non-nominal) exit-status propagation from LOGINOUT (section 17).
+- Window size / `IO$_SETMODE` (section 17; `termcodes[]`'s payload bytes are still consumed
+  for framing but never applied, same as before - just now via an all-zero table).
+- Non-pty command execution (`noptycommand`, section 17) - still unimplemented.
+- `TCP_NODELAY`'s value (`1`) is an unverified guess, not confirmed against this VAX's own
+  TCP/IP Services headers - low-risk (silent perf-only fallback, not correctness/security)
+  but worth checking for real once there's a session to measure it on.
+- **Generating a real host key, wiring up the TCP/IP auxiliary-server entry, and an actual
+  end-to-end SSH client login** - the next milestone, not yet attempted (immediately above).
