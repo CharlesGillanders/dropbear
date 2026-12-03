@@ -1703,3 +1703,58 @@ the bug lives (kernel-mode, inside whatever `select()` traps into) but not yet a
 - Once a fix is found: re-enable the `SPAWN`, verify a full `vaxctl stop`/`start` cycle
   end-to-end (including a real SSH connection) before calling this genuinely done.
 - Everything else already listed in section 23's "Still open".
+
+## 25. Phase 3: the "no controlling terminal" theory tested and REFUTED (2026-12-03)
+
+**Status: the leading theory from section 24 is wrong.** Tested directly, cheaply, and
+conclusively, with no reboot needed at all: from an already-running, healthy, interactive
+DCL session, ran the *exact same* `SPAWN/NOWAIT/NOLOG/INPUT=NLA0:/OUTPUT=...` pattern used
+at boot time, against the same one-shot debug loop script, targeting the same
+`DROPBEAR.EXE`:
+
+```
+SPAWN/NOWAIT/NOLOG/INPUT=NLA0:/OUTPUT=DUA1:[DB.ETC]DROPBEAR_LISTEN_TEST.LOG/PROCESS="DBTEST" @DUA1:[DB.ETC]DROPBEAR_LISTEN_LOOP_DEBUG.COM
+```
+
+Result: **completely healthy.** `SHOW SYSTEM` showed `DBTEST` sitting in `LEF` (correctly
+blocked in `accept()`) with CPU time flat at `0.15s` across repeated samples - the normal,
+correct idle-wait signature, not the busy-loop one. A real `ssh` client then authenticated
+successfully through it; the process's own log shows a clean, complete, unremarkable run:
+
+```
+Not backgrounding
+Child connection from 10.0.2.2:38530
+Pubkey auth succeeded for 'CHARLES' with ssh-rsa key ...
+VMS: non-pty command execution not implemented
+Exit (CHARLES) from <unknown:0>: Exited normally
+```
+
+(The last two lines are expected and not a bug - the test `ssh` client ran with no tty on
+its own stdin, so it requested a plain exec rather than a pty session, hitting the
+already-known, already-documented `noptycommand` limitation from section 17 - unrelated to
+this investigation.)
+
+**Conclusion: `/INPUT=NLA0:` (no controlling terminal) is not the cause of the busy-loop
+by itself.** The section 24 theory - that UCX's `select()` needs some terminal-tied
+context the spawned subprocess doesn't have - is refuted: this subprocess has exactly
+that same "no terminal" property and works perfectly. The real differentiator must be
+something specific to being invoked from *within `SYSTARTUP_VMS.COM`'s own process
+context* at boot time - its particular quotas, privileges, or a timing dependency on
+something that settles shortly after boot completes - not simply "has no terminal."
+Reproducing *that* specific context without actually being mid-boot isn't possible from
+an interactive session; confirming it would need another real reboot-cycle experiment
+(e.g., instrumenting `SYSTARTUP_VMS.COM` itself to log `SHOW PROCESS/PRIVILEGE`,
+`SHOW PROCESS/QUOTA` and `F$GETJPI` details immediately before the `SPAWN`, captured to a
+file the same way the listener's own log was), not a quick follow-on test.
+
+### Still open
+
+- The real differentiator between "boot-time `SYSTARTUP_VMS.COM` context" and "interactive
+  session context" remains unidentified. Candidates: process quotas/privileges specific to
+  the startup phase, a logical or UCX-internal structure not yet fully settled at that
+  point in boot (even though `TCPIP$STARTUP.COM` reports complete beforehand), or
+  something else about `SPAWN` from that specific parent process. Next step, if pursued:
+  capture `SHOW PROCESS/PRIVILEGE`/`SHOW PROCESS/QUOTA`/`F$GETJPI` from inside
+  `DROPBEAR_STARTUP.COM` itself (to a file, same pattern as the listener's own log) on a
+  real reboot, and compare directly against the same commands run interactively.
+- Everything else already listed in sections 23-24's "Still open".
