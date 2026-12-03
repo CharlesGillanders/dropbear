@@ -465,6 +465,37 @@ static char *authorized_keys_filepath() {
 	char *pathname = NULL, *dir = NULL;
 	const char *filename = "authorized_keys";
 
+#ifdef __VMS
+	/* ses.authstate.pw_dir comes back from VMS's own getpwnam() as a
+	 * native VMS directory spec ("DUA1:[CHARLES]", confirmed directly -
+	 * PORTING.md section 21), not a Unix path - concatenating "/.ssh/
+	 * authorized_keys" Unix-style onto it (the generic code below) makes
+	 * an unparseable hybrid string ("DUA1:[CHARLES]/.ssh/authorized_keys").
+	 * Build the native spec directly instead: replace pw_dir's trailing
+	 * "]" with ".SSH]AUTHORIZED_KEYS." - matching this port's own
+	 * installation convention (one flat SSH subdirectory, same as every
+	 * other DUA1:[...] layout in this project; svr_opts.authorized_keys_dir's
+	 * "~/.ssh" setting isn't reinterpreted here, VMS has no real per-user
+	 * flexibility to offer over this one fixed shape anyway). */
+	{
+		const char *home = ses.authstate.pw_dir;
+		size_t homelen = strlen(home);
+		const char *suffix = ".SSH]AUTHORIZED_KEYS.";
+		if (homelen > 0 && home[homelen - 1] == ']') {
+			homelen--;
+		}
+		len = homelen + strlen(suffix) + 1;
+		pathname = m_malloc(len);
+		/* Not "%.*s%s": vms_snprintf.c explicitly doesn't support a '*'
+		 * (dynamic) width/precision - confirmed directly, this crashed
+		 * the server (PORTING.md section 21). memcpy the fixed-length
+		 * prefix instead. */
+		memcpy(pathname, home, homelen);
+		strcpy(pathname + homelen, suffix);
+		return pathname;
+	}
+#endif
+
 	dir = expand_homedir_path_home(svr_opts.authorized_keys_dir,
 				       ses.authstate.pw_dir);
 
@@ -504,7 +535,9 @@ static int checkpubkey(const char* keyalgo, unsigned int keyalgolen,
 	}
 #endif
 	/* check file permissions, also whether file exists */
-	if (checkpubkeyperms() == DROPBEAR_FAILURE) {
+	{
+	int cpp_ret = checkpubkeyperms();
+	if (cpp_ret == DROPBEAR_FAILURE) {
 		TRACE(("bad authorized_keys permissions, or file doesn't exist"))
 	} else {
 		int fd;
@@ -522,6 +555,7 @@ static int checkpubkey(const char* keyalgo, unsigned int keyalgolen,
 		if (!authfile) {
 			TRACE(("checkpubkey: failed opening %s: %s", filename, strerror(errno)))
 		}
+	}
 	}
 #if DROPBEAR_SVR_MULTIUSER
 	if ((seteuid(origuid)) < 0 ||
@@ -580,6 +614,46 @@ static int checkpubkeyperms() {
 	int ret = DROPBEAR_SUCCESS;
 
 	TRACE(("enter checkpubkeyperms"))
+
+#ifdef __VMS
+	/* authorized_keys_filepath()'s native VMS spec
+	 * ("DUA1:[CHARLES.SSH]AUTHORIZED_KEYS.") has no "/" at all, so the
+	 * generic walk-up-by-splitting-on-/ below would never execute even
+	 * once - checking nothing, not even the file itself. Check the file
+	 * and its one containing directory directly instead (there's no
+	 * deeper hierarchy to walk on VMS anyway - every account's home
+	 * directory here is a single top-level DUA1:[NAME] directory). */
+	{
+		char dirpath[512];
+		size_t pathlen = strlen(path);
+		size_t i;
+		if (checkfileperm(path) != DROPBEAR_SUCCESS) {
+			TRACE(("checkpubkeyperms: bad perm on %s", path))
+			ret = DROPBEAR_FAILURE;
+		}
+		/* "DUA1:[CHARLES.SSH]AUTHORIZED_KEYS." -> "DUA1:[CHARLES.SSH]"
+		 * (the containing directory, as its own file spec) */
+		for (i = pathlen; i > 0; i--) {
+			if (path[i - 1] == ']') {
+				/* Not "%.*s" - see authorized_keys_filepath()'s own
+				 * comment on vms_snprintf.c and '*' precision. */
+				if (i >= sizeof(dirpath)) {
+					i = sizeof(dirpath) - 1;
+				}
+				memcpy(dirpath, path, i);
+				dirpath[i] = '\0';
+				if (checkfileperm(dirpath) != DROPBEAR_SUCCESS) {
+					TRACE(("checkpubkeyperms: bad perm on %s", dirpath))
+					ret = DROPBEAR_FAILURE;
+				}
+				break;
+			}
+		}
+		m_free(path);
+		TRACE(("leave checkpubkeyperms"))
+		return ret;
+	}
+#endif
 
 	/* Walk back up path checking permissions, stopping at either homedir,
 	 * or root if the path is outside of the homedir. */

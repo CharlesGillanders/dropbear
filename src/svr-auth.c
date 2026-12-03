@@ -269,7 +269,13 @@ static int checkusername(const char *username, unsigned int userlen) {
 		return DROPBEAR_FAILURE;
 	}
 
-	/* check if we are running as non-root, and login user is different from the server */
+#ifndef __VMS
+	/* check if we are running as non-root, and login user is different from the server.
+	 * Doesn't apply on VMS: DROPBEAR_SVR_MULTIUSER is 0 here because there's no
+	 * seteuid()/setegid() to do a Unix-style privilege switch with (section 20), not
+	 * because this process's own identity is meant to constrain who can log in - the
+	 * real identity switch happens on the pty, via LOGINOUT (sections 13-17), regardless
+	 * of which VMS account the listener process itself happens to be running as. */
 	uid = geteuid();
 	if (!(DROPBEAR_SVR_MULTIUSER && uid == 0) && uid != ses.authstate.pw_uid) {
 		TRACE(("running as nonroot, only server uid is allowed"))
@@ -280,6 +286,7 @@ static int checkusername(const char *username, unsigned int userlen) {
 		ses.authstate.checkusername_failed = 1;
 		return DROPBEAR_FAILURE;
 	}
+#endif
 
 	/* check for non-root if desired */
 	if (svr_opts.norootlogin && ses.authstate.pw_uid == 0) {
@@ -303,6 +310,7 @@ static int checkusername(const char *username, unsigned int userlen) {
 	}
 #endif /* HAVE_GETGROUPLIST */
 
+#ifndef __VMS
 	TRACE(("shell is %s", ses.authstate.pw_shell))
 
 	/* check that the shell is set */
@@ -330,10 +338,14 @@ static int checkusername(const char *username, unsigned int userlen) {
 	dropbear_log(LOG_WARNING, "User '%s' has invalid shell, rejected",
 				ses.authstate.pw_name);
 	return DROPBEAR_FAILURE;
-	
+
 goodshell:
 	endusershell();
 	TRACE(("matching shell"))
+#endif /* !__VMS */
+	/* No /etc/shells concept on VMS - there's no Unix-style login shell to
+	 * validate at all. LOGINOUT (not Dropbear) establishes the real session
+	 * once the pty is created (sections 13-17); this check doesn't apply. */
 
 	TRACE(("uid = %d", ses.authstate.pw_uid))
 	TRACE(("leave checkusername"))
