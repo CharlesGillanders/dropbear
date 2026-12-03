@@ -740,9 +740,114 @@ image via `vaxctl`.
 ### What's still open (updated from section 15)
 
 - **Window size** (`IO$_SETMODE` with terminal dimensions) - not yet looked at.
-- **Integrating this into Dropbear's actual session code** (replacing whatever currently
-  starts a local shell with this pty-plus-`LOGINOUT` mechanism, and replacing Dropbear's
-  own main-loop `select()` call with one that also watches the self-pipe built here) is
-  unstarted - this is now the single biggest remaining piece of the PTY/process model.
+- ~~Integrating this into Dropbear's actual session code~~ - **done at the source level,
+  see section 17.**
 - Only tested with a single pending read in flight at a time; `PTD$CANCEL` for in-flight
   I/O on teardown is still unexercised.
+
+## 17. Phase 3: PTY mechanism wired into Dropbear's real session code (2026-12-03)
+
+**Status: source-complete, regression-checked on Linux, not yet built/linked on the VAX**
+(see the last bullet below - that's a separate, larger undertaking of its own). This
+replaces svr-chansession.c's Unix fork()+`pty_allocate()`+`exec()` model with sections
+13-16's proven mechanism for a real interactive SSH session, not just a standalone probe.
+
+**New file: `vms/vms_pty.c`/`vms_pty.h`.** Generalizes `probes_pty/pty_probe3.c`'s
+single-shot script into a reusable `VmsPty` handle (`vms_pty_create()` →
+`vms_pty_start()` → `vms_pty_read()`/`vms_pty_write()` → `vms_pty_close()`), multi-instance
+(heap-allocated, not the probes' static globals - more than one pty channel per process is
+possible in principle even without `fork()`, e.g. two session channels on one connection).
+Two things needed for real traffic that the probes didn't need for a fixed test script:
+
+- **A ring buffer** decouples "an AST delivered a chunk" from "the event loop got around to
+  reading it". The next `PTD$READ` is only re-queued once the ring has room for another
+  full chunk - real backpressure, not silent data loss, with a logged (not silent) overflow
+  as a last-resort safety net sized generously relative to one chunk.
+- **A single in-flight `PTD$WRITE`, tracked with its own completion AST** (the probes used
+  `astadr=0`, fire-and-forget, fine for one scripted write). `vms_pty_write()` called while
+  a write is still in flight returns `0` (nothing accepted, not an error) - the caller's
+  data stays queued in Dropbear's own circular buffer and `writechannel()` retries it next
+  event-loop pass. **Known inefficiency, not yet fixed:** the self-pipe fd used for the
+  channel's `writefd` is always select()-writable (it's a loopback socket, not the real
+  constraint), so a busy in-flight write causes a tight retry loop until the completion AST
+  clears it, rather than the fd simply not being offered to `select()` as writable. Fine
+  for correctness, wasteful of CPU on a single already-slow VAX if write latency is high;
+  worth revisiting once there's a real server running to measure it on.
+
+**`svr-chansession.c` changes, all `#ifdef __VMS`:**
+
+- `sessionpty()`: `vms_pty_create()` (PTD$CREATE + GETDVIW) in place of `pty_allocate()`.
+  `chansess->master` keeps its existing role as a Unix-code "do we have a pty yet" sentinel
+  (any value `!= -1`) even though it's not a real fd on VMS - everywhere else that reads it
+  (`sessionwinchange()`'s early-return, `ptycommand()`'s pty-allocated check) is left alone.
+  No `pty_setowner()` equivalent: LOGINOUT establishes the real identity itself once the
+  remote user's own VMS username/password are validated on the pty (section 13) - there's
+  no separate "chown the tty" step the way a forked Unix shell needs.
+- `sessionwinchange()`/`get_termmodes()`: still consume their payload bytes (packet framing
+  has to stay in sync either way) but don't act on them yet - termios and `IO$_SETMODE`
+  aren't wired up (previous bullet, section 16's open-items list).
+- `ptycommand()`: **no `fork()`/`vfork()` at all.** `vms_pty_start()` (SYS$CREPRC against
+  the pty `sessionpty()` already created) spawns LOGINOUT as a genuinely separate detached
+  VMS process - simpler than the Unix path here, which has to fork dropbear itself just to
+  get a process to `exec()` over. The returned self-pipe fd becomes both `channel->readfd`
+  and `channel->writefd` (`bidir_fd = 1`, matching the existing meaning of that flag: one
+  fd standing in for a bidirectional connection). `chansess->pid` is set to SYS$CREPRC's own
+  VMS pid - not a Unix `pid_t` anything calls `waitpid()` on, just a meaningful nonzero
+  value for the sentinel role described next.
+- `sesscheckclose()`: the existing Unix logic waits for `chansess->exit.exitpid != -1`,
+  normally set by `svr_chansess_checksignal()`'s `waitpid()`/`SIGCHLD` handling - none of
+  which exists on VMS. Added a VMS branch: once `vms_pty_is_eof()` (set by the read AST
+  the moment a `PTD$READ` comes back with an I/O error - LOGINOUT/the pty is gone) is true,
+  synthesize `chansess->exit = {exitpid: chansess->pid, exitsignal: -1, exitstatus: 0}`.
+  **Known simplification:** this is always a nominal "exited with status 0" - LOGINOUT's
+  *real* exit code isn't propagated (would need something like polling `SYS$GETJPIW` on
+  `JPI$_FINALEXC` before the process fully vanishes, or an exit-notification AST via
+  `SYS$CREPRC`'s own completion mechanism - neither built yet). Good enough for the SSH
+  client to see the session end cleanly; not good enough to report real command failure.
+- `noptycommand()` (exec/subsystem requests without a pty - e.g. plain `exec`, SFTP): left
+  **unimplemented** for VMS, returns `DROPBEAR_FAILURE` with a log message. This port's
+  target is interactive shell access; non-pty command execution needs its own VMS
+  mechanism (no fork to redirect fds onto, no pty to reuse) not even probed yet.
+- `execchild()` (the Unix fork-child body: `clearenv()`, `execvp()`, etc.) is now `#ifndef
+  __VMS` - it's unused on VMS and several of its calls aren't RTL functions this port has
+  confirmed exist, so there's no reason to make the VMS compiler digest it.
+
+**`common-channel.c` changes, both `#ifdef __VMS`, both deliberately small:** a VMS pty
+channel's `readfd`/`writefd` are the self-pipe, not a real data-carrying fd - `select()`/
+`FD_SET`/`FD_ISSET` in `setchannelfds()`/`channelio()` work on it completely unmodified
+(it's a real loopback socket), so **no changes were needed there at all**. Only the two
+places that call `read()`/`write()` directly on the fd needed a branch:
+
+- `send_msg_channel_data()`: `vms_pty_read(channel->vms_pty, ...)` in place of `read(fd,
+  ...)`, mimicking its return-value contract exactly (`>0` bytes, `0` = EOF, `-1`/`EAGAIN`
+  = nothing ready) so none of the surrounding EOF/close-handling logic needed to change.
+- `writechannel_fallback()` (this build has no `HAVE_WRITEV`, confirmed absent from
+  `vms/config.h`): `vms_pty_write(channel->vms_pty, circ_p1, circ_len1)` in place of
+  `write(fd, circ_p1, circ_len1)`, same contract (bytes accepted, or `0`, or `-1`/`errno`).
+
+A new `struct Channel` field, `void *vms_pty` (`#ifdef __VMS`, forward-declared as `struct
+VmsPty *` so `channel.h` doesn't need to include `vms_pty.h`), is how `common-channel.c`
+reaches the handle without needing to know anything about `ChanSess`. `m_malloc`'s
+`calloc()` backing means every new channel already has it zeroed - no extra init needed.
+
+**Verification done:** the Linux build (`build-linux`) was rebuilt clean after every one of
+the above changes (`#ifdef __VMS` keeps that build's code path byte-for-byte what it was
+before) - `make dropbear` succeeds with only pre-existing, unrelated warnings.
+
+**Verification *not* done, and the honest scope of "wired in" here:** this is a *source*
+integration, reviewed against the proven mechanism from sections 13-16, not yet compiled or
+linked on the VAX as part of a real `dropbear` server binary. **No full Dropbear server has
+been built on the VAX at all yet** - everything on-VAX so far is the crypto library
+(`CRYPTO.OLB`, section 8) plus standalone test probes (`vms/test/*.c`, `probes_pty/*.c`).
+Compiling the other ~50-odd source files that make up the actual server (`svr-main.c`,
+`svr-session.c`, `netio.c`, the auth paths, etc.) with DEC C and linking them against
+`CRYPTO.OLB` and this new `vms_pty.c` is its own substantial next phase - likely to surface
+further RTL gaps the same way `probes/rtl/` did for sockets, and a reasonable next step
+before claiming an actual VAX SSH login works end to end.
+- Also still open, carried over from section 16, and from this section:
+  - `PTD$CANCEL` for in-flight read/write cancellation on teardown.
+  - The write-retry busy-loop inefficiency noted above.
+  - Real (non-nominal) exit-status propagation from LOGINOUT.
+  - Window size / `IO$_SETMODE`.
+  - Non-pty command execution (`noptycommand`).
+  - **The actual on-VAX build/link of the full server** - the big one.

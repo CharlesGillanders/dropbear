@@ -35,6 +35,9 @@
 #include "listener.h"
 #include "runopts.h"
 #include "netio.h"
+#ifdef __VMS
+#include "../vms/vms_pty.h"
+#endif
 
 static void send_msg_channel_open_failure(unsigned int remotechan, int reason,
 		const char *text, const char *lang);
@@ -423,6 +426,14 @@ static int writechannel_fallback(struct Channel* channel, int fd, circbuffer *cb
 
 	/* Write the first portion of the circular buffer */
 	cbuf_readptrs(cbuf, &circ_p1, &circ_len1, &circ_p2, &circ_len2);
+#ifdef __VMS
+	/* See the matching comment in send_msg_channel_data(): a VMS pty
+	 * channel's "fd" is a self-pipe, the real transfer goes through
+	 * PTD$WRITE via vms_pty_write() instead of a real write(). */
+	if (channel->vms_pty) {
+		written = circ_len1 ? vms_pty_write(channel->vms_pty, circ_p1, circ_len1) : 0;
+	} else
+#endif
 	written = write(fd, circ_p1, circ_len1);
 	if (written < 0) {
 		if (errno != EINTR && errno != EAGAIN) {
@@ -735,6 +746,16 @@ static void send_msg_channel_data(struct Channel *channel, int isextended) {
 	buf_putint(ses.writepayload, 0);
 
 	/* read the data */
+#ifdef __VMS
+	/* A VMS pty channel's "fd" is a loopback-socket self-pipe, not a real
+	 * fd carrying the actual data (PTD$ I/O is AST-driven, not fd-based -
+	 * see vms/vms_pty.h and PORTING.md section 17). select()/FD_SET still
+	 * work unmodified on it; only the byte transfer itself needs this
+	 * branch, in place of a real read(). */
+	if (!isextended && channel->vms_pty) {
+		len = vms_pty_read(channel->vms_pty, buf_getwriteptr(ses.writepayload, maxlen), maxlen);
+	} else
+#endif
 	len = read(fd, buf_getwriteptr(ses.writepayload, maxlen), maxlen);
 
 	if (len <= 0) {

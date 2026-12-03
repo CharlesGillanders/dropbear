@@ -37,6 +37,9 @@
 #include "agentfwd.h"
 #include "runopts.h"
 #include "auth.h"
+#ifdef __VMS
+#include "../vms/vms_pty.h"
+#endif
 
 /* Handles sessions (either shells or programs) requested by the client */
 
@@ -47,7 +50,9 @@ static int sessionsignal(const struct ChanSess *chansess);
 static int noptycommand(struct Channel *channel, struct ChanSess *chansess);
 static int ptycommand(struct Channel *channel, struct ChanSess *chansess);
 static int sessionwinchange(const struct ChanSess *chansess);
+#ifndef __VMS
 static void execchild(const void *user_data_chansess);
+#endif
 static void addchildpid(struct ChanSess *chansess, pid_t pid);
 static void sesssigchild_handler(int val);
 static void closechansess(const struct Channel *channel);
@@ -77,6 +82,20 @@ const struct ChanType svrchansess = {
 static int sesscheckclose(struct Channel *channel) {
 	struct ChanSess *chansess = (struct ChanSess*)channel->typedata;
 	TRACE(("sesscheckclose, pid %d, exitpid %d", chansess->pid, chansess->exit.exitpid))
+
+#ifdef __VMS
+	/* No SIGCHLD/waitpid() on VMS to notice LOGINOUT exiting - our own
+	 * AST already knows (vms_pty_is_eof(), set the moment a PTD$READ
+	 * comes back with an I/O error), so use that as the exit signal
+	 * instead. This only gives a nominal exit status (0), not LOGINOUT's
+	 * real one - see PORTING.md section 17. */
+	if (chansess->vms_pty && vms_pty_is_eof(chansess->vms_pty)
+			&& chansess->exit.exitpid == -1) {
+		chansess->exit.exitpid = (int)chansess->pid;
+		chansess->exit.exitsignal = -1;
+		chansess->exit.exitstatus = 0;
+	}
+#endif
 
 	if (chansess->exit.exitpid != -1) {
 		channel->flushing = 1;
@@ -483,20 +502,29 @@ static int sessionwinchange(const struct ChanSess *chansess) {
 		/* haven't got a pty yet */
 		return DROPBEAR_FAILURE;
 	}
-			
+
 	termc = buf_getint(ses.payload);
 	termr = buf_getint(ses.payload);
 	termw = buf_getint(ses.payload);
 	termh = buf_getint(ses.payload);
-	
+
+#ifdef __VMS
+	/* IO$_SETMODE window-size equivalent not yet implemented (PORTING.md
+	 * section 17) - the payload above is still consumed so the packet
+	 * framing stays in sync, the resize itself is just not applied yet. */
+	(void)termc; (void)termr; (void)termw; (void)termh;
+#else
 	pty_change_window_size(chansess->master, termr, termc, termw, termh);
+#endif
 
 	return DROPBEAR_SUCCESS;
 }
 
 static void get_termmodes(const struct ChanSess *chansess) {
 
+#ifndef __VMS
 	struct termios termio;
+#endif
 	unsigned char opcode;
 	unsigned int value;
 	const struct TermCode * termcode;
@@ -504,12 +532,20 @@ static void get_termmodes(const struct ChanSess *chansess) {
 
 	TRACE(("enter get_termmodes"))
 
+#ifndef __VMS
 	/* Term modes */
 	/* We'll ignore errors and continue if we can't set modes.
 	 * We're ignoring baud rates since they seem evil */
 	if (tcgetattr(chansess->master, &termio) == -1) {
 		return;
 	}
+#else
+	/* No termios-equivalent mode-setting on the VMS pty yet (PORTING.md
+	 * section 17) - the loop below still has to consume the term-mode
+	 * string from the payload so packet framing stays in sync, it just
+	 * doesn't apply anything from it. */
+	(void)chansess;
+#endif
 
 	len = buf_getint(ses.payload);
 	TRACE(("term mode str %d p->l %d p->p %d", 
@@ -534,8 +570,8 @@ static void get_termmodes(const struct ChanSess *chansess) {
 			continue;
 		}
 		termcode = &termcodes[(unsigned int)opcode];
-		
 
+#ifndef __VMS
 		switch (termcode->type) {
 
 			case TERMCODE_NONE:
@@ -576,12 +612,17 @@ static void get_termmodes(const struct ChanSess *chansess) {
 					termio.c_cflag &= ~(termcode->mapcode);
 				}
 				break;
-				
+
 		}
+#else
+		(void)termcode; (void)value;
+#endif
 	}
+#ifndef __VMS
 	if (tcsetattr(chansess->master, TCSANOW, &termio) < 0) {
 		dropbear_log(LOG_INFO, "Error setting terminal attributes");
 	}
+#endif
 	TRACE(("leave get_termmodes"))
 }
 
@@ -612,20 +653,43 @@ static int sessionpty(struct ChanSess * chansess) {
 	if (chansess->master != -1) {
 		dropbear_exit("Multiple pty requests");
 	}
+#ifdef __VMS
+	/* PTD$CREATE + SYS$GETDVIW(DVI$_DEVNAM) in place of pty_allocate() -
+	 * proven in probes_pty/pty_probe.c, see PORTING.md section 14. LOGINOUT
+	 * itself isn't spawned until ptycommand() (the memo's "when the
+	 * shell/program executes" point) - vms_pty_start() does that. */
+	chansess->vms_pty = vms_pty_create(namebuf, sizeof(namebuf));
+	if (!chansess->vms_pty) {
+		TRACE(("leave sessionpty: failed to allocate pty"))
+		return DROPBEAR_FAILURE;
+	}
+	/* master isn't a real fd on VMS - it's used elsewhere only as a
+	 * "do we have a pty yet" sentinel, so any value != -1 is fine. */
+	chansess->master = 0;
+#else
 	if (pty_allocate(&chansess->master, &chansess->slave, namebuf, 64) == 0) {
 		TRACE(("leave sessionpty: failed to allocate pty"))
 		return DROPBEAR_FAILURE;
 	}
-	
+#endif
+
 	chansess->tty = m_strdup(namebuf);
 	if (!chansess->tty) {
 		dropbear_exit("Out of memory"); /* TODO disconnect */
 	}
 
+#ifndef __VMS
 	pw = getpwnam(ses.authstate.pw_name);
 	if (!pw)
 		dropbear_exit("getpwnam failed after succeeding previously");
 	pty_setowner(pw, chansess->tty);
+	/* On VMS, LOGINOUT itself establishes the real identity once the
+	 * remote user's own username/password are validated on the pty - see
+	 * PORTING.md section 13 - so there's no separate "chown the tty"
+	 * step the way a forked Unix shell needs. */
+#else
+	(void)pw;
+#endif
 
 	/* Set up the rows/col counts */
 	sessionwinchange(chansess);
@@ -772,7 +836,17 @@ static int noptycommand(struct Channel *channel, struct ChanSess *chansess) {
 	int ret;
 
 	TRACE(("enter noptycommand"))
-	ret = spawn_command(execchild, chansess, 
+#ifdef __VMS
+	/* Running a command/subsystem (sftp, exec, etc.) without a pty needs a
+	 * separate VMS mechanism (no fork() to redirect fds onto, and no pty to
+	 * reuse) that hasn't been built yet - this port's primary target is
+	 * interactive shell access via ptycommand() below. See PORTING.md
+	 * section 17. */
+	(void)channel;
+	dropbear_log(LOG_WARNING, "VMS: non-pty command execution not implemented");
+	return DROPBEAR_FAILURE;
+#else
+	ret = spawn_command(execchild, chansess,
 			&channel->writefd, &channel->readfd, &channel->errfd,
 			&chansess->pid);
 
@@ -805,11 +879,51 @@ static int noptycommand(struct Channel *channel, struct ChanSess *chansess) {
 
 	TRACE(("leave noptycommand"))
 	return DROPBEAR_SUCCESS;
+#endif /* __VMS */
 }
 
 /* Execute a command or shell within a pty environment, and set up
  * redirection as appropriate.
  * Returns DROPBEAR_SUCCESS or DROPBEAR_FAILURE */
+#ifdef __VMS
+/* No fork() here at all: LOGINOUT runs as a genuinely separate, detached
+ * VMS process (SYS$CREPRC, spawned by vms_pty_start() against the pty
+ * sessionpty() already created) rather than a child of a forked dropbear -
+ * proven end to end in probes_pty/pty_probe.c through pty_probe3.c, see
+ * PORTING.md sections 13-17. */
+static int ptycommand(struct Channel *channel, struct ChanSess *chansess) {
+	int fd;
+
+	TRACE(("enter ptycommand"))
+
+	if (chansess->vms_pty == NULL || chansess->tty == NULL) {
+		dropbear_log(LOG_WARNING, "No pty was allocated, couldn't execute");
+		return DROPBEAR_FAILURE;
+	}
+
+	fd = vms_pty_start(chansess->vms_pty);
+	if (fd < 0) {
+		dropbear_log(LOG_WARNING, "ptycommand: failed to start pty/LOGINOUT");
+		return DROPBEAR_FAILURE;
+	}
+
+	/* chansess->pid is only used on VMS as a nonzero "has this session
+	 * actually started" sentinel for sesscheckclose() below - nothing
+	 * waitpid()s on it. SYS$CREPRC's own pid is a meaningful value to put
+	 * there anyway. */
+	chansess->pid = (pid_t)vms_pty_pid(chansess->vms_pty);
+
+	channel->vms_pty = chansess->vms_pty;
+	channel->writefd = fd;
+	channel->readfd = fd;
+	channel->bidir_fd = 1;
+	ses.maxfd = MAX(ses.maxfd, fd);
+	setnonblocking(fd);
+
+	TRACE(("leave ptycommand"))
+	return DROPBEAR_SUCCESS;
+}
+#else /* !__VMS */
 static int ptycommand(struct Channel *channel, struct ChanSess *chansess) {
 
 	pid_t pid;
@@ -936,6 +1050,7 @@ static int ptycommand(struct Channel *channel, struct ChanSess *chansess) {
 	TRACE(("leave ptycommand"))
 	return DROPBEAR_SUCCESS;
 }
+#endif /* !__VMS */
 
 /* Add the pid of a child to the list for exit-handling */
 static void addchildpid(struct ChanSess *chansess, pid_t pid) {
@@ -960,6 +1075,7 @@ static void addchildpid(struct ChanSess *chansess, pid_t pid) {
 
 }
 
+#ifndef __VMS
 /* Clean up, drop to user privileges, set up the environment and execute
  * the command/shell. This function does not return. */
 static void execchild(const void *user_data) {
@@ -1067,6 +1183,7 @@ static void execchild(const void *user_data) {
 	/* only reached on error */
 	dropbear_exit("Child failed");
 }
+#endif /* !__VMS */
 
 /* Set up the general chansession environment, in particular child-exit
  * handling */

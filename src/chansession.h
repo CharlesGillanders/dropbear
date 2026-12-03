@@ -51,6 +51,13 @@ struct ChanSess {
 	char * tty;
 	char * term;
 
+#ifdef __VMS
+	/* The pty created by sessionpty() (PTD$CREATE'd, LOGINOUT not yet
+	 * spawned) - ptycommand() starts it and moves the handle onto the
+	 * Channel itself (see channel.h). NULL until sessionpty() succeeds. */
+	struct VmsPty *vms_pty;
+#endif
+
 	/* exit details */
 	struct exitinfo exit;
 

@@ -84,6 +84,15 @@ struct Channel {
 	const struct ChanType* type;
 
 	enum dropbear_prio prio;
+
+#ifdef __VMS
+	/* Non-NULL if readfd/writefd are a loopback-socket self-pipe standing
+	 * in for a VMS PTD$ pty (no native pty fd exists on VMS) - set by
+	 * svr-chansession.c's ptycommand(), read by common-channel.c's
+	 * send_msg_channel_data()/writechannel() in place of read()/write() on
+	 * the fd itself. See vms/vms_pty.h and PORTING.md section 17. */
+	struct VmsPty *vms_pty;
+#endif
 };
 
 struct ChanType {
