@@ -1454,3 +1454,59 @@ material (section 1's own `~/.vaxsim-dbtest/` note).
   port's own fixed one-flat-subdirectory convention, not a general re-implementation of
   Unix home-directory semantics on VMS - fine for this project, worth being explicit that
   it isn't meant to generalize further without more thought.
+
+## 22. Phase 3: the listener restart made permanent (2026-12-03)
+
+**Status: done, verified on the real VAX.** Section 20's `NON_INETD_MODE` listener
+needed something external to relaunch it after every connection; until now that meant
+manually re-running `DROPBEAR -F -R` by hand each time. Two new DCL files follow this
+project's existing `SYSTARTUP_VMS.COM` hook pattern (the `GNU_CC` block in
+`vmsconf/systartup_vms.com`):
+
+- `vms/dropbear_listen_loop.com` - `DROPBEAR "-F" "-R"` in a `GOTO`-loop; the same DCL
+  subprocess just keeps relaunching the server image after every connection ends.
+- `vms/dropbear_startup.com` - defines the `DBRANDOM_SEED` logical system-wide (section
+  12; previously only ever `DEFINE`d interactively, lost on every reboot), then
+  `SPAWN/NOWAIT/NOLOG/PROCESS="DROPBEAR_SSH"`s the loop above. `SPAWN/NOWAIT` rather than
+  a batch queue, deliberately: this system's job queue manager isn't running
+  (`SHOW QUEUE/BATCH` → `%JBC-E-JOBQUEDIS`), and starting it is a separate, bigger
+  decision outside this port's scope. `SPAWN/NOWAIT` is the standard VMS idiom for
+  exactly this case - the subprocess outlives `STARTUP` once it exits, the same as a
+  detached process would.
+
+Wired into the real `SYS$MANAGER:SYSTARTUP_VMS.COM` (and its tracked mirror,
+`vmsconf/systartup_vms.com`) with a guarded call, same shape as the existing `GNU_CC`
+line:
+
+```
+$ IF F$SEARCH("DUA1:[DB.ETC]DROPBEAR_STARTUP.COM") .NES. "" THEN @DUA1:[DB.ETC]DROPBEAR_STARTUP.COM
+```
+
+**Verified directly on the VAX:** ran `DROPBEAR_STARTUP.COM` by hand (simulating what
+`SYSTARTUP_VMS.COM` does at boot); `SHOW SYSTEM` showed a `DROPBEAR_SSH` process sitting
+in `LEF` (blocked in `accept()`). A real `ssh` client then authenticated through it
+(same `CHARLES`/pubkey fixture as section 21); `SHOW SYSTEM` afterward showed the *same*
+process ID, back in `LEF`, with CPU time up from 0.13s to 19.20s - confirming the DCL
+loop relaunched `DROPBEAR.EXE` in place rather than needing a new process. A second
+connection, run the same way, produced the same result again (CPU time up to 38.92s,
+same PID, back in `LEF`) - two sequential connections served with zero manual
+intervention between them.
+
+Both test connections used a non-interactive `ssh` client (stdin not a tty, no `-t`), so
+each one authenticated successfully but then hit `shell request failed on channel 0` -
+expected, and consistent with section 17's `noptycommand` (non-pty exec) being
+unimplemented, not a bug in the restart mechanism itself.
+
+**Not yet separately verified:** this proves the hook runs correctly when invoked, not
+that it survives an actual `vaxctl stop`/reboot cycle (`SYSTARTUP_VMS.COM`'s normal
+trigger). Next person to do a clean boot test should confirm the listener comes up
+without any manual step at all.
+
+New companion doc: `vms/USAGE.md` - the practical build/start/connect walkthrough for
+this port as it stands today, separate from this file's build-log structure.
+
+### Still open
+
+Everything listed in section 21's "Still open" except the two items this section closes
+(listener restart, `DBRANDOM_SEED` permanence). Plus the reboot-cycle verification noted
+above.
