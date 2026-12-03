@@ -103,6 +103,15 @@ static void main_inetd() {
 	seedrandom();
 
 	if (svr_opts.reexec_childpipe < 0) {
+#ifdef __VMS
+		/* UCX's auxiliary server hands the connection to this process as
+		 * SYS$INPUT/SYS$OUTPUT (fd 0/1) - plain read()/write() on them
+		 * work fine (that's all svr_session() below needs), but UCX's
+		 * getsockname() doesn't recognise that inherited channel as a
+		 * socket ("invalid i/o channel") - confirmed on a real inbound
+		 * connection, PORTING.md section 19. Just skip the source-address
+		 * log line; nothing else in this function needs it. */
+#else
 		/* In case our inetd was lax in logging source addresses */
 		get_socket_address(0, NULL, NULL, &host, &port, 0);
 			if (strchr(host, ':') != NULL) {
@@ -113,6 +122,7 @@ static void main_inetd() {
 
 		m_free(host);
 		m_free(port);
+#endif
 
 		/* Don't check the return value - it may just fail since inetd has
 		 * already done setsid() after forking (xinetd on Darwin appears to do

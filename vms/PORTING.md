@@ -1075,3 +1075,159 @@ theoretical.
   but worth checking for real once there's a session to measure it on.
 - **Generating a real host key, wiring up the TCP/IP auxiliary-server entry, and an actual
   end-to-end SSH client login** - the next milestone, not yet attempted (immediately above).
+
+## 19. Phase 3: the SSH login attempt - UCX's inherited socket, and the real blocker found (2026-12-03)
+
+**Status: infrastructure built and working end to end up to the point of a real architectural
+mismatch, found by direct measurement on the VAX, not guessed.** This section covers wiring
+a real inbound TCP connection to `DROPBEAR.EXE` for the first time - host key generation,
+the TCP/IP Services (UCX) auxiliary-server entry, and what a real connection attempt
+actually does - ending in a precise, confirmed blocker: **UCX's `select()` doesn't work on
+the socket this auxiliary-server-spawned process inherits**, which the whole Dropbear event
+loop depends on for its one server connection. Fixing that is its own phase (sketched at the
+end), not attempted here.
+
+### Host key: generated via `-R`, lazily, on first real use
+
+`vms/localoptions.h` overrides `RSA_PRIV_FILENAME` (`default_options.h`'s own value is the
+Unix path `/etc/dropbear/dropbear_rsa_host_key`, which doesn't land anywhere real through
+DEC C's path translation) to a native VMS spec, `DUA1:[DB.ETC]DROPBEAR_RSA_HOST_KEY.DAT`
+(`DUA1:[DB.ETC]` created once by hand, same convention as every other `DUA1:[DB...]`
+directory in this port). `-R` (`svr_opts.delay_hostkey`) defers key loading until the first
+real KEX (`svr-kex.c`'s `signkey_generate()` path already in the server build, section 18) -
+exactly matched to `INETD_MODE`, where there's no long-lived daemon process to generate the
+key at startup the way a normal `dropbear -R`-less listener would.
+
+### Entropy seed file: the install step from section 12's design, done for real
+
+Section 12 designed this but explicitly left it undone ("a TODO for the harness once this
+lands"). Done now: 32 bytes of real entropy from this PC's own `/dev/urandom`, uploaded as
+`DUA1:[DB.ETC]DROPBEAR_SEED.DAT` via `vaxctl put --binary` (ASCII transfer would corrupt
+arbitrary bytes), the local copy securely deleted immediately after, file protection set to
+`(SYSTEM:RW, OWNER:RW, GROUP:, WORLD:)` - as sensitive as a host key, per the design. A
+logical name `DBRANDOM_SEED` (`DEFINE/SYSTEM/EXEC DBRANDOM_SEED DUA1:[DB.ETC]`) points
+`vms_random.c`'s hardcoded `DBRANDOM_SEED:DROPBEAR_SEED.DAT` at it. **Not yet done:** this
+logical only exists for the current boot (defined interactively, not from `SYSTARTUP_VMS.COM`)
+- a real deployment needs it made permanent there.
+
+### `DROPBEAR_RUN.COM` / the UCX service entry
+
+```
+$ DROPBEAR :== $DUA1:[DB.OBJ]DROPBEAR.EXE
+$ DROPBEAR "-i" "-R"
+$ EXIT
+```
+registered with
+```
+UCX SET SERVICE DROPBEAR_SSH /PORT=22 /PROTOCOL=TCP /PROCESS_NAME=DBSSH /USER_NAME=SYSTEM
+    /FILE=DUA1:[DB.ETC]DROPBEAR_RUN.COM /LIMIT=5 /FLAGS=LISTEN
+UCX ENABLE SERVICE DROPBEAR_SSH
+```
+- UCX is this VAX's TCP/IP product (DEC TCP/IP Services, formerly "UCX"), and
+`TCPIP$INETACP` is its inetd-equivalent auxiliary server, already running. The host's SIMH
+config (`mv3900/mv3900.ini`, predating this session) already NATs host port 2222 to the
+VAX's 10.0.2.15:22 - this was anticipated, not newly wired up.
+
+**Two real DCL/UCX mechanics worth recording:**
+- **Quoted-argument case preservation.** A `RUN foo.exe` doesn't pass arguments the way a
+  foreign command does; `DROPBEAR :== $image` then `DROPBEAR -i -R` *looked* right but
+  failed ("Missing argument") - DCL **downcases unquoted foreign-command arguments**.
+  `-R` became `-r` (a real flag, expecting a keyfile argument next - hence the misleading
+  "Missing argument" rather than an obviously-wrong-flag error) and `-F` became `-f`
+  (genuinely invalid, confirmed by the resulting "Invalid option -f"). Fixed by quoting
+  each flag: `DROPBEAR "-i" "-R"` (used in both the interactive tests and `DROPBEAR_RUN.COM`).
+- **`UCX SET SERVICE` with only some qualifiers can silently corrupt the service record**
+  rather than merge cleanly with the existing one - seen as `User_name: not defined` (even
+  right after explicitly setting it), a `SET SERVICE` with only `/FILE=` not taking effect
+  at all (`UCX SHOW SERVICE/FULL` kept showing the old file), and eventually an outright
+  `%TCPIP-E-STARTERROR ... Service User_name is incorrect -RMS-E-RNF` on `ENABLE`. The
+  reliable pattern that was eventually settled on: always re-issue the *entire* `SET
+  SERVICE` line with every qualifier (`/PORT /PROTOCOL /PROCESS_NAME /USER_NAME /FILE
+  /LIMIT /FLAGS=LISTEN`) together in one command, never incrementally; `DISABLE SERVICE`
+  then `ENABLE SERVICE` to reset a stuck `Active:` connection counter (seen stuck above 0
+  after several failed/aborted connection attempts, persisting across later attempts in a
+  way that looked like - but wasn't - the real symptom).
+
+### The actual connection attempts: what each successive fix uncovered
+
+Each of these was hit for real on an actual inbound TCP connection through the NAT
+(`ssh -p 2222 ... 127.0.0.1`), not reasoned about in the abstract - and each one's fix came
+from the *previous* section's own established pattern (an `#ifdef __VMS` branch skipping or
+substituting the one Unix-specific thing), applied to a newly-discovered call site each
+time:
+
+1. **`get_socket_address(0, ...)` → `getsockname()` fails, "invalid i/o channel".**
+   `main_inetd()`'s one call (just for a "Child connection from x:y" log line) skipped
+   outright under `__VMS`. Then the *same* failure resurfaced from two more call sites this
+   pass hadn't touched yet - `svr_session()`'s `svr_ses.addrstring` (connection-info
+   logging) and `svr_ses.remotehost` (utmp/PAM accounting, neither active on VMS) - both
+   given fixed placeholder strings under `__VMS` instead. (`svr-chansession.c`'s fourth call
+   site, `make_connection_string()`, turned out to already be excluded: it's
+   `#if !DROPBEAR_VFORK`, and `DROPBEAR_VFORK` defaults to 1 whenever `HAVE_FORK` isn't
+   defined - true here, section 3 - with no edit needed.)
+2. **`setnonblocking(0)` → `fcntl(F_GETFL)` fails, `EINVAL`.** Confirmed (next point) that
+   the *older* BSD mechanism, `ioctl(fd, FIONBIO, ...)`, fails too (`EBADF`) - so there's no
+   POSIX-level way to make this descriptor non-blocking at all. Made a no-op under `__VMS`
+   (stays blocking; low risk here since the only other caller, `ptycommand()`'s self-pipe,
+   never actually depends on its own blocking mode either - it's only ever read right after
+   `select()` already said it's readable).
+3. **`select()` on fd 0 itself → fails, `ENOTSOCK` ("socket operation on non-socket").**
+   **This is the real blocker**, found via a small standalone diagnostic
+   (`probes_pty/probe_inetd.c`, swapped in for `DROPBEAR.EXE` in the UCX service's run file
+   temporarily, then restored) built specifically to pin down exactly this question after
+   steps 1-2 kept surfacing one call at a time in the full, slow rebuild/recompile/relink
+   loop - the same "isolate it in a minimal test first" discipline this port has used
+   throughout (sections 13-16's PTY probes, the snprintf work). Measured directly on fd 0
+   of a real inbound connection:
+   | Call | Result |
+   | --- | --- |
+   | `getsockname(0, ...)` | fails, `EBADF`-family "invalid i/o channel" |
+   | `fcntl(0, F_GETFL)` | fails, `EINVAL` |
+   | `ioctl(0, FIONBIO, &one)` | fails, `EBADF` |
+   | `write(1, "probe-hello", 13)` | **succeeds**, all 13 bytes |
+   | `select(1, {0}, NULL, NULL, 3s)` | **fails, `ENOTSOCK`** |
+   | `read(0, buf, 16)` | returns 0 (EOF - the test client had already disconnected) |
+
+   **The pattern this reveals:** UCX's auxiliary server hands this process its connection as
+   plain `SYS$INPUT`/`SYS$OUTPUT` (fd 0/1) - genuinely usable for direct `read()`/`write()`,
+   which is why the SSH protocol bytes themselves would transfer fine - but it is **not**
+   registered in UCX's own internal socket table the way a descriptor from `socket()`/
+   `accept()` would be, so every BSD-socket-introspection or -control call that goes through
+   that table (`getsockname`, `fcntl`, the older `ioctl(FIONBIO)`, and critically `select()`)
+   rejects it as not a socket at all. Dropbear's whole event loop (`common-session.c`'s main
+   loop, `setchannelfds()`/`channelio()` in `common-channel.c`) is built around multiplexing
+   every active fd - the connection, every open channel, the pty self-pipe, the signal pipe -
+   through one `select()` call each pass. **A descriptor `select()` itself refuses to touch
+   can't be multiplexed with anything else in that loop at all**, which is a different and
+   harder problem than the read()/write()-redirection fix this port already built for the
+   pty (section 16-17's self-pipe trick) - that trick works *because* the self-pipe side
+   handed to `select()` is a real loopback socket; here, the thing that needs to go into
+   `select()` is the one descriptor UCX itself won't let any BSD socket call touch.
+
+**Confirmed working, this pass, in order:** host key generation on first connection, the
+entropy seed file's read-mix-rewrite step (no complaint logged after it was seeded), the
+UCX service accepting and spawning a real connection for a real inbound TCP SYN (`Active:`
+count incrementing, a real VMS process existing briefly), and three successive rounds of
+`get_socket_address`/`setnonblocking` call sites being found, fixed, and gotten past -
+each confirmed by the *next* distinct failure message appearing in `DROPBEAR_RUN.LOG`
+(`DEFINE/USER SYS$ERROR` to a log file, since `SYS$ERROR` can't be the connection socket
+itself) rather than the same one repeating. The last one before this section's blocker:
+`"Exit before auth from <unknown:0>: Error in select"` - confirming the real SSH session
+setup (host key, entropy, the version banner, `common_session_init()`) had all already
+completed by the time `select()` itself failed.
+
+**Not yet attempted, and why it's a separate phase:** the real fix is almost certainly the
+same shape as the pty's own self-pipe trick, applied to the *main connection* instead of a
+channel - have a dedicated thread/AST-driven mechanism do the actual `$QIO`-level reads and
+writes against whatever the real VMS I/O channel underneath fd 0/1 is (not through UCX's
+BSD emulation layer, which is precisely what doesn't support this), signalling a loopback
+socket that *is* select()-able for the rest of the event loop to multiplex normally. Finding
+the right primitive for that (is there a way to get the raw $QIO channel number UCX's CRTL
+hands out for an inherited socket fd? does `$QIO` work on it directly even though `select()`
+doesn't?) is new research, not a small follow-on fix - this section stops at having pinned
+down precisely what's broken and why, rather than guessing at a fix without being able to
+verify it the way every other piece of this port has been verified.
+
+**Housekeeping:** the UCX service and `DROPBEAR_RUN.COM` are left pointing at the real
+`DROPBEAR.EXE` (not the diagnostic probe), `Active:`/connection-limit state reset, ready for
+whoever picks up the `select()` problem next.

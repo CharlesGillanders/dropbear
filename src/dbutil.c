@@ -639,6 +639,24 @@ void setnonblocking(int fd) {
 		return;
 	}
 #endif
+#ifdef __VMS
+	/* Confirmed on a real inbound connection (vms/probes_pty/probe_inetd.c,
+	 * PORTING.md section 19): UCX's auxiliary server hands this process the
+	 * connection as SYS$INPUT/SYS$OUTPUT (fd 0/1), and neither
+	 * fcntl(F_GETFL) ("invalid argument") nor the older ioctl(FIONBIO)
+	 * ("bad file number") can make that descriptor non-blocking - plain
+	 * read()/write() on it work fine (also confirmed), just never return
+	 * EAGAIN. A no-op here (stays blocking) is the simplest option that
+	 * doesn't need faking. Known limitation, not a correctness bug: a
+	 * single-connection-at-a-time inetd server (vms/localoptions.h's
+	 * DROPBEAR_SVR_* limits) can still stall briefly on a slow write to a
+	 * slow client, worth revisiting for robustness once there's a real
+	 * server to measure it on. The pty self-pipe fd (vms_pty.c) this also
+	 * gets called on doesn't actually need non-blocking mode either - it's
+	 * only ever read() right after select() already said it's readable. */
+	(void)fd;
+	return;
+#endif
 	fl = fcntl(fd, F_GETFL, 0);
 	if (fl == -1) {
 		/* F_GETFL shouldn't fail */

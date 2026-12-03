@@ -142,6 +142,14 @@ void svr_session(int sock, int childpipe) {
 #endif
 
 	/* for logging the remote address */
+#ifdef __VMS
+	/* UCX's getsockname()/getpeername() don't work on the auxiliary
+	 * server's inherited SYS$INPUT/SYS$OUTPUT channel ("invalid i/o
+	 * channel", confirmed on a real connection - PORTING.md section 19,
+	 * same limitation as svr-main.c's main_inetd()). addrstring is only
+	 * used for logging, so a fixed placeholder is fine here. */
+	svr_ses.addrstring = m_strdup("unknown:0");
+#else
 	get_socket_address(ses.sock_in, NULL, NULL, &host, &port, 0);
 	len = strlen(host) + strlen(port) + 2;
 	svr_ses.addrstring = m_malloc(len);
@@ -153,6 +161,7 @@ void svr_session(int sock, int childpipe) {
 	}
 	m_free(host);
 	m_free(port);
+#endif
 
 #if DROPBEAR_PLUGIN
         /* Initializes the PLUGIN Plugin */
@@ -204,8 +213,15 @@ void svr_session(int sock, int childpipe) {
 	svr_chansessinitialise();
 	svr_algos_initialise();
 
-	get_socket_address(ses.sock_in, NULL, NULL, 
+#ifdef __VMS
+	/* Only used for utmp/PAM accounting (chansess_login_alloc(),
+	 * svr-authpam.c), neither active on VMS - same getsockname()
+	 * limitation as svr_ses.addrstring above. */
+	svr_ses.remotehost = m_strdup("unknown");
+#else
+	get_socket_address(ses.sock_in, NULL, NULL,
 			&svr_ses.remotehost, NULL, 1);
+#endif
 
 	/* set up messages etc */
 	ses.remoteclosed = svr_remoteclosed;

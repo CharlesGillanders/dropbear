@@ -87,6 +87,15 @@
 #define NON_INETD_MODE 0
 #define INETD_MODE 1
 
+/* default_options.h's host-key paths are Unix-style absolute paths
+ * ("/etc/dropbear/..."); DEC C's RTL Unix-path translation doesn't make
+ * "/etc/dropbear" land anywhere real on this VAX. Use a native VMS spec
+ * instead - DUA1:[DB.ETC] (created once by hand, like every other DUA1:[DB...]
+ * directory in this port) - open()/fopen() take a native spec exactly like
+ * a Unix one. Only RSA is enabled (vms/localoptions.h above), so only its
+ * path needs overriding. */
+#define RSA_PRIV_FILENAME "DUA1:[DB.ETC]DROPBEAR_RSA_HOST_KEY.DAT"
+
 /* ---- OpenVMS VAX only -------------------------------------------------- */
 #if defined(__VAX) || defined(__vax__) || defined(vax)
 /* libtomcrypt can't detect VAX: little-endian, 32-bit words, no LTC_FAST */
