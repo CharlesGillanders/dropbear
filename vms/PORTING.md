@@ -1758,3 +1758,179 @@ file the same way the listener's own log was), not a quick follow-on test.
   `DROPBEAR_STARTUP.COM` itself (to a file, same pattern as the listener's own log) on a
   real reboot, and compare directly against the same commands run interactively.
 - Everything else already listed in sections 23-24's "Still open".
+
+## 26. Phase 3: quota/privilege comparison, and the disk-rebuild theory tested and REFUTED (2026-12-03)
+
+**Status: two more theories eliminated.** Continuing the search for what's actually
+different about `SYSTARTUP_VMS.COM`'s own process context (section 25 refuted "no
+controlling terminal" as the cause).
+
+### Privilege/quota comparison: no smoking gun
+
+Instrumented `DROPBEAR_STARTUP.COM` itself to capture `SHOW PROCESS/PRIVILEGE`,
+`SHOW PROCESS/QUOTA` and several `F$GETJPI` items to files immediately before the `SPAWN`
+(written synchronously, so readable via FTP even once the subsequent `SPAWN` hangs), and
+compared directly against the same commands run from an interactive `SYSTEM` session:
+
+| | Interactive `SYSTEM` | `SYSTARTUP_VMS.COM`'s own process |
+| --- | --- | --- |
+| Privileges | Full list (`BYPASS`,`CMKRNL`,`SYSPRV`, ...) | **Identical, full list** |
+| Process name | `SYSTEM` | `STARTUP` |
+| Mode | `INTERACTIVE` | `OTHER` |
+| Terminal | a real device | **blank - none at all** |
+| BIOLM/DIOLM | 100/100 | 100/100 |
+| BYTLM | 39872 | 45184 |
+| ASTLM | 98 | 99 |
+| ENQLM | 200 | 194 |
+| FILLM | 300 | 91 |
+| TQLM | 30 | 7 |
+| PRCLM | 10 | 8 |
+
+Privileges are **identical**. Quotas differ somewhat (`FILLM`/`TQLM`/`PRCLM` smaller) but
+nowhere near zero or obviously exhausted - nothing here looks like a hard resource wall
+this port's single-connection listener would hit. No clear culprit in this data.
+
+### The disk-rebuild-state theory: tested directly, REFUTED
+
+A good catch from Charles: every single boot-time reproduction of the busy-loop so far
+had followed a `vaxctl stop --force` (needed to recover from the *previous* hang), so
+`DATA1`/`DATA2` always showed `%MOUNT-I-REBUILD, volume was improperly dismounted` on
+that boot. The clean, working interactive tests (sections 22, 25) happened on an
+already-settled system, long past any rebuild. This is a real, previously-uncontrolled
+confound - worth checking before concluding anything else.
+
+Tested directly: did a genuinely clean `vaxctl stop` (no `--force`), confirmed by
+`%SHUTDOWN-I-DISMOUNT` appearing in the shutdown sequence (not just `SYSTEM SHUTDOWN
+COMPLETE` after a forced kill), then booted **twice** to confirm `DATA1`/`DATA2` mounted
+completely cleanly with no rebuild message at all (`grep MOUNT-I- log/vaxctl-console.log`
+showed only `MOUNTED` lines, no `REBUILD` line, for both volumes). *Then*, with a verified
+clean mount history, uploaded the `SPAWN`-enabled `DROPBEAR_STARTUP.COM` while the system
+was up, did one more clean stop, and booted again.
+
+Result: **the exact same busy-loop** (sustained ~45% CPU, completely flat host-level
+`/proc/<pid>/io` byte counters, hung at the identical point right after
+`DROPBEAR_STARTUP.COM` would run) - on a boot with a *provably* clean `DATA1`/`DATA2`
+mount, no rebuild-in-progress anywhere in the log. **The disk mount/rebuild state has
+nothing to do with this bug.** Worth having checked directly rather than assumed, since it
+was a genuine, previously-untested confound - but it's eliminated now.
+
+### A process/tooling note from this round, worth keeping
+
+Lost real time twice to the same self-inflicted mistake: issuing `vaxctl put` immediately
+after a `stop`/`start`, before the VAX's FTP service was actually back up, which fails
+silently-ish (`"Connection refused"` on stderr, easy to miss if not checked) - the
+*previous* file version then stays in effect for that whole boot with no obvious sign
+anything was wrong until the busy-loop reappeared unexpectedly on a boot that should have
+been clean. Lesson: after any `stop`/`start`, always verify an upload actually landed
+(`vaxctl get` the file back and `diff` it) before trusting the next boot to use it -
+never assume a `put` succeeded just because the command returned.
+
+### Still open
+
+- The real differentiator between boot-time `SYSTARTUP_VMS.COM` context and interactive
+  session context remains unidentified. Ruled out so far: no controlling terminal
+  (section 25), disk mount/rebuild state (this section), and privilege differences (this
+  section finds none). Quota differences exist but look modest, not exhausted.
+  Candidates left: something UCX-internal not yet settled at that exact point in boot
+  (even though `TCPIP$STARTUP.COM` reports complete beforehand) - the `.<start>` account
+  name shown in this process's own quota display, distinct from a normal interactive
+  login's account, may be worth investigating directly, as might whatever makes `MODE`
+  `OTHER` instead of `INTERACTIVE` or `BATCH`.
+- Everything else already listed in sections 23-25's "Still open".
+
+## 27. Phase 3: timing refuted, then a working SYLOGIN.COM workaround (2026-12-03)
+
+**Status: the listener auto-starts reliably again, via a different mechanism than
+sections 20-22 used - the underlying kernel busy-loop itself is still unexplained.**
+
+### The timing/settling theory: tested and REFUTED, with timestamped proof
+
+One more theory remained after sections 24-26 (kernel-mode spin confirmed; not caused by
+missing terminal, disk-rebuild state, or privilege differences): maybe something
+UCX-internal just hasn't finished settling at the exact point `SYSTARTUP_VMS.COM` reaches
+this port's hook, even though `TCPIP$STARTUP.COM` itself already reported complete.
+Tested directly by inserting a 30-second `WAIT` before the `SPAWN`, with `WRITE
+SYS$OUTPUT` breadcrumbs at each step so the console log shows unambiguous proof rather
+than inferring from CPU/IO alone. Two independent runs both showed the exact same
+pattern:
+
+```
+VMSDBG: DROPBEAR_STARTUP entered,     22:46:35.05
+VMSDBG: about to WAIT 30s,            22:46:35.06
+VMSDBG: WAIT done, about to SPAWN,    22:47:05.06   (exactly 30.00s later)
+VMSDBG: SPAWN issued,                 22:47:05.29   (SPAWN itself returns instantly)
+```
+
+...followed by the identical busy-loop (flat `/proc/<pid>/io`, sustained CPU), still
+active two minutes after `SPAWN issued` printed. The `WAIT` elapsed precisely and `SPAWN`
+returned normally every time - the parent process's own execution is fine. The hang is
+100% inside the spawned child, consistent with the PC/PSL kernel-mode evidence from
+section 24. Timing relative to boot is not the cause, decisively.
+
+### The workaround: run it from SYLOGIN.COM instead
+
+With every theory about *why* `SYSTARTUP_VMS.COM`'s own process context triggers this
+refuted except "something about that process's own identity, not yet identified"
+(section 26), the practical move is to stop running the `SPAWN` from that context at all
+- not fix the mystery, sidestep it. Interactive `SPAWN` with the exact same
+`/INPUT=NLA0:/OUTPUT=...` pattern has been directly verified healthy multiple times now
+(sections 25-26). `SYLOGIN.COM` runs on every login and already has precedent in this
+project (the `GCC` foreign-command symbol, per `CLAUDE.md`) - moving the hook there means
+it runs from a genuinely interactive process's context instead.
+
+Implementation:
+- `DROPBEAR_STARTUP.COM` gained a one-shot guard
+  (`IF F$TRNLNM("DROPBEAR_SSH_STARTED") .NES. "" THEN EXIT`, then
+  `DEFINE/SYSTEM/EXEC DROPBEAR_SSH_STARTED "1"`) so it only spawns once per boot, not
+  once per login.
+- `vmsconf/systartup_vms.com`'s call to it was removed (replaced with a comment pointing
+  here).
+- `vmsconf/sylogin.com` gained a guarded call in its `MODE_BATCH` section (same
+  `IF F$SEARCH(...) THEN @...` pattern as before), so it fires for interactive and batch
+  logins.
+
+**Verified end to end, with a real `vaxctl stop`/`start` cycle:** `vaxctl start`'s own
+automatic `SYSTEM` login satisfies the "first login" trigger, so this is still
+effectively automatic from the operator's point of view. After boot, `SHOW SYSTEM` showed
+`DROPBEAR_SSH` running, correctly blocked in `accept()` (`LEF`, flat CPU) - not the
+busy-loop. A real `ssh` client authenticated through it; the listener served the
+connection (CPU time climbed, confirming real work) and looped back to `LEF` afterward,
+ready for the next one - the restart-on-exit mechanism works via this path too.
+
+Also hit the same transient, unrelated host-level SIMH NAT bind-retry glitch from section
+24 three more times this session (relaunching fixed it every time) - it seems to recur
+more often under rapid repeated `stop`/`start` cycling than originally thought; still
+unrelated to this port's own code.
+
+### A new, separate, NOT yet investigated bug found along the way
+
+Testing with a **real** human-typed login (not a synthetic probe script, not an
+unattended client with no input) surfaced something new: the client reached the genuine
+`LOGINOUT` `Username:` prompt successfully, but typing an actual username produced no
+echo and no response at all - the session just hung. A `SHOW SYSTEM` at that point showed
+only `DROPBEAR_SSH` itself, no separate `LOGINOUT` process - consistent with `LOGINOUT`
+having already exited right after printing its prompt, before it could process any real
+input. Because this port's architecture serves one connection at a time, that stuck
+session also blocked a second connection attempt (refused with `Connection reset by
+peer`) until a full `stop`/`start` cleared it.
+
+This is a **different** bug from this section's kernel busy-loop - no CPU spin signature
+at all, just a dead end - and it's new precisely because every prior pty test (sections
+14-17, 21) only ever used either no input, or synthetic `PTD$WRITE` calls from a
+controlled probe script; this is the first time a real, live, interactively-typed
+keystroke stream has gone through the full integrated path
+(`ssh` client -> Dropbear channel -> `vms_pty_write()` -> the real pty -> `LOGINOUT`).
+
+### Still open
+
+- The new interactive-input hang above - not investigated at all yet. Candidates worth
+  checking first: the already-documented missing window-size/`IO$_SETMODE` support
+  (section 17/21's "still open" list) - a real interactive terminal negotiates window
+  size during setup in a way no prior test exercised; or a bug specific to the live
+  AST-driven read/write path in `vms_pty.c` that only shows up with real, irregularly-timed
+  keystroke-by-keystroke input rather than one synthetic bulk write.
+- The kernel busy-loop's actual root cause (sections 24-26) remains unidentified - the
+  SYLOGIN.COM workaround avoids it, doesn't explain it. Worth revisiting if anyone ever
+  needs to run this (or anything like it) from genuine `SYSTARTUP_VMS.COM` context again.
+- Everything else already listed in sections 23-26's "Still open" that this section
+  doesn't touch.

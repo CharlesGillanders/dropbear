@@ -8,8 +8,12 @@ and exactly where the honest limits are.
 **Status in one line:** a real SSH client can complete a full handshake,
 authenticate by public key against a real VMS account, and reach that
 account's genuine `LOGINOUT` session over a pty — see PORTING.md §§20-21.
-No one has typed a VMS password over this yet, and non-pty command
-execution (`ssh host command`) isn't implemented.
+The listener now auto-starts reliably on boot (§27, via `SYLOGIN.COM`,
+not `SYSTARTUP_VMS.COM` — see below). **A real human login has not yet
+succeeded**: typing an actual username at the `Username:` prompt hung
+the session with no echo (PORTING.md §27, not yet investigated) — stick
+to unattended/no-input connections for now. Non-pty command execution
+(`ssh host command`) isn't implemented either.
 
 ## 1. Build and install (on the VAX, via `vaxctl`)
 
@@ -55,12 +59,14 @@ The server is `NON_INETD_MODE` (PORTING.md §20): it listens itself, one
 connection per process invocation (no `fork()` on this platform), and
 relies on something external to relaunch it after each connection ends.
 
-**Permanent, via `SYSTARTUP_VMS.COM` — currently DISABLED (2026-12-03),
-see below.** Two DCL files, following this project's existing `GNU_CC`
-startup-hook pattern (`vmsconf/systartup_vms.com`):
+**Permanent, via `SYLOGIN.COM` (not `SYSTARTUP_VMS.COM` — see why
+below).** Two DCL files, following this project's existing `GNU_CC`
+startup-hook pattern (`vmsconf/systartup_vms.com` /
+`vmsconf/sylogin.com`):
 
-- `DUA1:[DB.ETC]DROPBEAR_STARTUP.COM` — defines the `DBRANDOM_SEED`
-  logical system-wide (lost on every reboot otherwise) and spawns the
+- `DUA1:[DB.ETC]DROPBEAR_STARTUP.COM` — guarded to run only once per
+  boot (`DROPBEAR_SSH_STARTED` logical), defines the `DBRANDOM_SEED`
+  logical system-wide (lost on every reboot otherwise), and spawns the
   loop below via `SPAWN/NOWAIT` (this system's batch queue manager isn't
   running — `SHOW QUEUE/BATCH` → `%JBC-E-JOBQUEDIS` — so this is the
   standard VMS idiom in its place, not a batch job).
@@ -68,31 +74,29 @@ startup-hook pattern (`vmsconf/systartup_vms.com`):
   `GOTO`-loop, so the same DCL subprocess just keeps relaunching the
   server image after every connection, forever.
 
-Wired into `SYSTARTUP_VMS.COM` with a guarded call, same shape as the
-existing `GNU_CC` block:
+**Why `SYLOGIN.COM` and not `SYSTARTUP_VMS.COM`:** a real `vaxctl
+stop`/boot cycle found that running this from `SYSTARTUP_VMS.COM`'s own
+process hits a genuine kernel-mode busy-loop (confirmed via PC/PSL
+register sampling — `CURMOD=K` the whole time; PORTING.md §24), never
+reproduced interactively no matter what was tried (no controlling
+terminal, disk-rebuild state, `SPAWN` timing, privilege differences —
+all ruled out directly, §§25-27). The practical fix is to not run it
+from that context at all: `SYLOGIN.COM` runs on every login, and
+`vaxctl start`'s own automatic `SYSTEM` login satisfies the "first
+login after boot" trigger, so this is still effectively automatic in
+practice. Wired in with a guarded call, same shape as `SYSTARTUP_VMS.COM`'s
+`GNU_CC` block, in `SYLOGIN.COM`'s `MODE_BATCH` section:
 
 ```
 $ IF F$SEARCH("DUA1:[DB.ETC]DROPBEAR_STARTUP.COM") .NES. "" THEN @DUA1:[DB.ETC]DROPBEAR_STARTUP.COM
 ```
 
-**Verified working when run interactively (2026-12-03):** ran
-`DROPBEAR_STARTUP.COM` directly from a DCL session; it spawned a
-`DROPBEAR_SSH` process (`SHOW SYSTEM`) sitting in `LEF` (blocked in
-`accept()`); a real `ssh` client authenticated through it; the same
-process (same PID) looped back to `LEF` afterward with no manual
-restart; a second connection was then served the same way.
-
-**But a real `vaxctl stop`/boot cycle found two real bugs** (PORTING.md
-§23) that interactive testing never exercised: (1) the `SPAWN` without
-`/INPUT`/`/OUTPUT` shared the console with the never-exiting listener
-subprocess and wedged the whole boot — fixed by redirecting both
-streams away from the console; (2) with that fixed, boot-time `SPAWN`
-still hits a genuine CPU busy-loop (confirmed via flat host-level disk
-I/O counters alongside sustained high CPU — not real work), root cause
-still unknown. **The `SPAWN` line in `DROPBEAR_STARTUP.COM` is
-currently commented out** pending a fix — only the `DBRANDOM_SEED`
-logical definition runs automatically at boot. Start the listener
-manually (below) for now.
+**Verified end to end (2026-12-03) across a real `vaxctl stop`/`start`
+cycle:** after boot, `SHOW SYSTEM` showed `DROPBEAR_SSH` already
+running, correctly blocked in `accept()` (`LEF`, flat CPU — not the
+busy-loop); a real `ssh` client authenticated through it; the listener
+served the connection and looped back to `LEF` afterward, ready for the
+next one, with zero manual intervention anywhere in this sequence.
 
 **Ad hoc (for testing one connection by hand):**
 
@@ -140,8 +144,16 @@ and the `LOGINOUT` banner.
 
 ## 5. What doesn't work yet (honest limits)
 
-- **No completed login.** Nobody has typed the real VMS password over
-  this; the port stops deliberately at `Username:`/`Password:`.
+- **A real human login hangs.** Reaching `Username:` works; typing an
+  actual username at it does not — the session hangs with no echo, and
+  `LOGINOUT` appears to have already exited by that point. Not yet
+  investigated (PORTING.md §27) — candidates include the missing
+  window-size support below, or a bug in the live AST-driven pty
+  read/write path that only shows up with real keystroke-by-keystroke
+  input (every earlier pty test used either no input or one synthetic
+  bulk write from a probe script, never a live human typing). Because
+  this port serves one connection at a time, a hung session also blocks
+  the next connection attempt until the listener is restarted.
 - **`ssh host command` / non-interactive exec** isn't implemented —
   only an interactive pty session.
 - **No window-size (`IO$_SETMODE`) support** — a resize during a
@@ -151,7 +163,5 @@ and the `LOGINOUT` banner.
   isn't propagated back over the SSH channel yet.
 - **Pty writes retry in a busy loop** (inefficient, not yet fixed).
 - **`TCP_NODELAY`'s value is an unverified guess.**
-- Restarting across an actual VAX reboot (not just a direct
-  `DROPBEAR_STARTUP.COM` invocation) hasn't been separately verified.
 
-See `PORTING.md` §§17-21 for the full detail behind each of these.
+See `PORTING.md` §§17-21 and §27 for the full detail behind each of these.
