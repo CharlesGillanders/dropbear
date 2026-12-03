@@ -1510,3 +1510,86 @@ this port as it stands today, separate from this file's build-log structure.
 Everything listed in section 21's "Still open" except the two items this section closes
 (listener restart, `DBRANDOM_SEED` permanence). Plus the reboot-cycle verification noted
 above.
+
+## 23. Phase 3: reboot-cycle test finds two real bugs; listener auto-start DISABLED pending a fix (2026-12-03)
+
+**Status: the persistent-listener startup hook from section 22 is reverted to a safe
+no-op.** A real `vaxctl stop`/boot cycle (the one verification section 22 flagged as
+still open) surfaced two further real bugs, both specific to launching the listener from
+genuine automatic system startup rather than from an interactive DCL session (which is
+how every previous test, including section 22's own two-connection verification, actually
+exercised it).
+
+### Bug 1: the spawned subprocess wedges the console (fixed)
+
+`DROPBEAR_STARTUP.COM`'s original `SPAWN/NOWAIT/NOLOG/PROCESS="DROPBEAR_SSH" @...` (no
+`/INPUT`/`/OUTPUT`) shares the parent's **current terminal** for the subprocess's
+`SYS$INPUT`/`SYS$OUTPUT` - at boot time, that parent is `SYSTARTUP_VMS.COM` itself, on the
+physical console `OPA0`. Harmless for a short-lived utility; fatal here because
+`DROPBEAR_LISTEN_LOOP.COM` never exits (it's the persistent listener), so it holds an
+un-redirected channel to `OPA0` open indefinitely. Confirmed directly: the console printed
+`DROPBEAR_SSH`'s own `"Not backgrounding"` log line (`src/svr-main.c:217`) and then
+nothing else, forever - no further boot output, pressing Return produced nothing, and
+`vaxctl`'s own automated console handling got stuck trying to find a login prompt that
+would now never come, since `STARTUP.COM` itself never finished. Recovered only via
+`vaxctl stop --force` (console unusable - the documented exception to never using it).
+
+Fix: redirect both streams away from the console -
+`/INPUT=NLA0:/OUTPUT=DUA1:[DB.ETC]DROPBEAR_LISTEN.LOG`. Verified this half of the fix
+worked: the next boot attempt never printed `"Not backgrounding"` on the console at all.
+
+### Bug 2: a genuine CPU busy-loop, boot-time-only (NOT fixed - root cause still unknown)
+
+With bug 1's fix in place, the console stayed quiet as intended - but the boot never
+progressed to a login prompt either, and stayed that way for 10+ minutes. Diagnosed with
+the same method section 20 used for its own busy-loop bug (CPU time alone can't tell slow
+real work apart from a spin; the I/O trend can): `ps` showed the SIMH process pinned
+around 28-30% CPU continuously, while `/proc/<pid>/io`'s host-level byte counters
+(`rchar`/`wchar`/`read_bytes`/`write_bytes`) were **completely flat** across repeated
+5-second samples. Climbing CPU with zero actual I/O is the busy-loop signature, not disk
+rebuild work and not a process legitimately blocked waiting for console input.
+
+This is a **new** bug, not a recurrence of section 20's old `*addrlen` busy-loop (that one
+is already fixed and was retested clean in section 22's two-connection verification) -
+the difference is specifically that this is the *first* time the listener has ever run
+from genuine automatic `SYSTARTUP_VMS.COM`/`SPAWN` context rather than an interactive DCL
+session. Plausible causes not yet investigated: process quotas or privileges inherited
+from `SYSTARTUP_VMS.COM`'s own restricted startup-phase context; a logical
+(`DBRANDOM_SEED` itself, or another TCP/IP-related one) not yet visible to a detached
+subprocess at this point in boot even though it's visible moments later to an interactive
+session; or a timing dependency on some other startup step (e.g. `TCPIP$STARTUP.COM`'s
+own completion) that an interactive test, running well after boot, never depends on.
+
+**Not yet investigated at all** - this needs its own dedicated session with a disposable
+snapshot, so a wedge/busy-loop can be recovered via `vaxctl reset` rather than another
+10+-minute force-stop/reboot cycle.
+
+### Recovery method used, worth keeping for next time
+
+Both bugs were recovered the same way, and it's a reusable pattern specific to this port:
+FTP (`vaxctl put`/`get`) is a separate VMS service from the console and from whatever
+hung - it kept responding through both the console wedge (bug 1) and the CPU busy-loop
+(bug 2), confirmed by successfully re-uploading a fixed/disabled `DROPBEAR_STARTUP.COM`
+*while the broken instance was still running*, before force-stopping it. That means the
+*next* boot reads the corrected file from disk with no race against boot timing - no need
+to catch a narrow window mid-boot.
+
+### Current state
+
+`DROPBEAR_STARTUP.COM`'s `SPAWN` line is commented out (`$!$ SPAWN...`), leaving only the
+`DBRANDOM_SEED` logical definition active. Verified with this disabled: a full
+`vaxctl stop`/`start` cycle now completes cleanly and automatically all the way to
+`session_initialised: True`/`ready: True` - confirming the boot hang really was the
+listener, not anything else in the startup path, and the rest of this port's boot-time
+changes are solid. The persistent-listener feature from section 22 is **not currently
+enabled on boot** until bug 2's root cause is found and fixed; starting the listener for a
+test session must be done manually from an interactive session for now (either
+`$ DROPBEAR "-F" "-R"` directly, or uncommenting the `SPAWN` line and running
+`DROPBEAR_STARTUP.COM` by hand, same as section 22's own original verification did).
+
+### Still open
+
+- Bug 2's actual root cause and fix.
+- Once fixed, re-verify the full persistent-listener startup hook across a real
+  `vaxctl stop`/`start` cycle again before considering section 22 genuinely closed.
+- Everything else already listed in section 22's "Still open".

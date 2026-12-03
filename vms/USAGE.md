@@ -55,9 +55,9 @@ The server is `NON_INETD_MODE` (PORTING.md §20): it listens itself, one
 connection per process invocation (no `fork()` on this platform), and
 relies on something external to relaunch it after each connection ends.
 
-**Permanent (recommended): via `SYSTARTUP_VMS.COM`.** Two DCL files,
-following this project's existing `GNU_CC` startup-hook pattern
-(`vmsconf/systartup_vms.com`):
+**Permanent, via `SYSTARTUP_VMS.COM` — currently DISABLED (2026-12-03),
+see below.** Two DCL files, following this project's existing `GNU_CC`
+startup-hook pattern (`vmsconf/systartup_vms.com`):
 
 - `DUA1:[DB.ETC]DROPBEAR_STARTUP.COM` — defines the `DBRANDOM_SEED`
   logical system-wide (lost on every reboot otherwise) and spawns the
@@ -75,14 +75,24 @@ existing `GNU_CC` block:
 $ IF F$SEARCH("DUA1:[DB.ETC]DROPBEAR_STARTUP.COM") .NES. "" THEN @DUA1:[DB.ETC]DROPBEAR_STARTUP.COM
 ```
 
-**Verified working on the real VAX (2026-12-03):** ran
-`DROPBEAR_STARTUP.COM` directly; it spawned a `DROPBEAR_SSH` process
-(`SHOW SYSTEM`) sitting in `LEF` (blocked in `accept()`); a real `ssh`
-client authenticated through it; the same process (same PID) looped
-back to `LEF` afterward with no manual restart; a second connection was
-then served the same way. This is a from-boot-forward mechanism — it
-hasn't yet been proven to survive an actual `vaxctl stop`/reboot cycle,
-only a direct invocation.
+**Verified working when run interactively (2026-12-03):** ran
+`DROPBEAR_STARTUP.COM` directly from a DCL session; it spawned a
+`DROPBEAR_SSH` process (`SHOW SYSTEM`) sitting in `LEF` (blocked in
+`accept()`); a real `ssh` client authenticated through it; the same
+process (same PID) looped back to `LEF` afterward with no manual
+restart; a second connection was then served the same way.
+
+**But a real `vaxctl stop`/boot cycle found two real bugs** (PORTING.md
+§23) that interactive testing never exercised: (1) the `SPAWN` without
+`/INPUT`/`/OUTPUT` shared the console with the never-exiting listener
+subprocess and wedged the whole boot — fixed by redirecting both
+streams away from the console; (2) with that fixed, boot-time `SPAWN`
+still hits a genuine CPU busy-loop (confirmed via flat host-level disk
+I/O counters alongside sustained high CPU — not real work), root cause
+still unknown. **The `SPAWN` line in `DROPBEAR_STARTUP.COM` is
+currently commented out** pending a fix — only the `DBRANDOM_SEED`
+logical definition runs automatically at boot. Start the listener
+manually (below) for now.
 
 **Ad hoc (for testing one connection by hand):**
 
