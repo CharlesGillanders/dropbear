@@ -79,13 +79,21 @@
 #define DO_MOTD                      0
 #define DROPBEAR_USER_ALGO_LIST      0
 
-/* ---- process model (section 17/18): inetd only ------------------------- */
-/* No fork()/daemon()/listen()/accept() on VMS v1: one dropbear process per
- * connection, started by the TCP/IP auxiliary server (BIND/INETD-style), the
- * SSH socket already on stdin/stdout. This compiles out all of svr-main.c's
- * NON_INETD_MODE path (the listening-socket/fork-per-connection daemon). */
-#define NON_INETD_MODE 0
-#define INETD_MODE 1
+/* ---- process model (section 20): Dropbear listens itself -------------- */
+/* INETD_MODE (sections 17/18) was tried first and abandoned: the UCX
+ * auxiliary server's connection handoff to a spawned process is not a real
+ * BSD socket (confirmed - probes_pty/probe_inetd.c, PORTING.md section 19),
+ * so select() on it always fails with ENOTSOCK. A socket this process
+ * accepts ITSELF works completely normally (probes_pty/probe_accept.c) -
+ * so Dropbear does its own listen()/accept() instead. No fork() on VMS
+ * (probes/rtl/), so DEBUG_NOFORK handles exactly one connection per process
+ * invocation and then exits (svr-main.c's existing "child" branch, taken
+ * unconditionally) rather than forking a child while the parent keeps
+ * accepting - something external restarts the listener for the next
+ * connection (PORTING.md section 20). */
+#define NON_INETD_MODE 1
+#define INETD_MODE 0
+#define DEBUG_NOFORK 1
 
 /* default_options.h's host-key paths are Unix-style absolute paths
  * ("/etc/dropbear/..."); DEC C's RTL Unix-path translation doesn't make

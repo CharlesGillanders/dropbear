@@ -35,6 +35,9 @@
 #include "channel.h"
 #include "runopts.h"
 #include "netio.h"
+#ifdef __VMS
+#include "vms_pty.h"
+#endif
 
 static void checktimeouts(void);
 static long select_timeout(void);
@@ -95,9 +98,20 @@ void common_session_init(int sock_in, int sock_out) {
 	if (!fuzz.fuzzing)
 #endif
 	{
+#ifdef __VMS
+	/* A real pipe() mixed into the same select() fd_set as a real socket
+	 * fails outright on UCX ("socket operation on non-socket", confirmed
+	 * directly once a real connection's childsock joined signal_pipe in
+	 * session_loop()'s select() - PORTING.md section 20) - a loopback
+	 * socket pair avoids that, same as vms_pty.c's own self-pipe. */
+	if (vms_make_selfpipe(&ses.signal_pipe[0], &ses.signal_pipe[1]) < 0) {
+		dropbear_exit("Signal pipe failed");
+	}
+#else
 	if (pipe(ses.signal_pipe) < 0) {
 		dropbear_exit("Signal pipe failed");
 	}
+#endif
 	setnonblocking(ses.signal_pipe[0]);
 	setnonblocking(ses.signal_pipe[1]);
 	ses.maxfd = MAX(ses.maxfd, ses.signal_pipe[0]);
@@ -218,7 +232,11 @@ void session_loop(void(*loophandler)(void)) {
 		}
 		
 		if (val < 0 && errno != EINTR) {
+#ifdef __VMS
+			dropbear_exit("Error in select: val=%d errno=%d maxfd=%d", val, errno, ses.maxfd);
+#else
 			dropbear_exit("Error in select");
+#endif
 		}
 
 		if (val <= 0) {

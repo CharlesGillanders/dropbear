@@ -281,11 +281,22 @@ static void main_noinetd(int argc, char ** argv, const char* multipath) {
 			struct sockaddr_storage remoteaddr;
 			socklen_t remoteaddrlen;
 
-			if (!FD_ISSET(listensocks[i], &fds)) 
+			if (!FD_ISSET(listensocks[i], &fds))
 				continue;
 
+#ifdef __VMS
+			/* UCX's accept() rejects an *addrlen input bigger than it
+			 * expects for the address family ("invalid buffer length",
+			 * confirmed directly - probes_pty/probe_accept.c, PORTING.md
+			 * section 20) - sizeof(remoteaddr) is sizeof(struct
+			 * sockaddr_storage), fake-rfc2553.h's 128-byte placeholder,
+			 * much bigger than the real struct sockaddr_in (16 bytes)
+			 * this port actually uses (IPv4 only throughout). */
+			remoteaddrlen = sizeof(struct sockaddr_in);
+#else
 			remoteaddrlen = sizeof(remoteaddr);
-			childsock = accept(listensocks[i], 
+#endif
+			childsock = accept(listensocks[i],
 					(struct sockaddr*)&remoteaddr, &remoteaddrlen);
 
 			if (childsock < 0) {

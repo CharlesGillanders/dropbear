@@ -28,6 +28,17 @@
 
 typedef struct VmsPty VmsPty;
 
+/* Loopback TCP socket pair standing in for a Unix self-pipe - UCX's
+ * select() rejects a non-socket fd (pipe()) mixed into the same fd_set as
+ * a real socket ("socket operation on non-socket", confirmed directly:
+ * common-session.c's ses.signal_pipe, a real pipe(), broke session_loop()'s
+ * select() the moment a real connection's socket joined it in the same
+ * fd_set - PORTING.md section 20). Used both for the pty channel's own
+ * self-pipe (vms_pty_start(), above) and for ses.signal_pipe
+ * (common-session.c), wherever a Unix self-pipe would otherwise need to be
+ * select()'d alongside a real socket. Returns 0 on success. */
+int vms_make_selfpipe(int *read_fd_out, int *write_fd_out);
+
 /* Creates a pty (PTD$CREATE) and discovers its slave device name via
  * SYS$GETDVIW. devname must be a caller-owned buffer of at least 65 bytes;
  * on success it holds the NUL-terminated slave device spec (e.g. "_FTA5:").

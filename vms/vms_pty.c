@@ -174,7 +174,7 @@ static void vms_pty_write_ast(unsigned long astprm)
     signal_pipe(pty);
 }
 
-static int make_selfpipe(int *read_fd_out, int *write_fd_out)
+int vms_make_selfpipe(int *read_fd_out, int *write_fd_out)
 {
     int listen_fd, write_fd, read_fd;
     struct sockaddr_in addr;
@@ -276,7 +276,7 @@ int vms_pty_start(VmsPty *pty)
     if (!(status & 1)) return -1;
     devname[devnam_len < sizeof(devname) - 1 ? devnam_len : sizeof(devname) - 1] = '\0';
 
-    if (make_selfpipe(&pty->pipe_rd, &pty->pipe_wr) < 0) {
+    if (vms_make_selfpipe(&pty->pipe_rd, &pty->pipe_wr) < 0) {
         dropbear_log(LOG_WARNING, "vms_pty_start: make_selfpipe failed");
         return -1;
     }

@@ -11,10 +11,11 @@
 #define DISABLE_SYSLOG 1 /* no <syslog.h> on VMS, probes/rtl/ - skips startsyslog() */
 
 /* compat.c's own daemon() fallback calls fork()/setsid() (neither exists on
- * VMS, probes/rtl/) - never actually called here (NON_INETD_MODE 0 compiles
- * out svr-main.c's one call site), but would still need those symbols to
- * link. Defining HAVE_DAEMON skips compat.c's fallback body entirely. */
-#define HAVE_DAEMON 1
+ * VMS, probes/rtl/) and would need those symbols to link. NON_INETD_MODE
+ * (section 20) does call daemon() once at startup unless given -F, so it
+ * needs a real symbol - compat.c itself now has a VMS-specific no-op
+ * version (#ifdef __VMS, ahead of the HAVE_DAEMON-guarded fallback), so
+ * HAVE_DAEMON is deliberately NOT defined here (it would skip that too). */
 
 /* Phase 3 (section 18): HAVE_* entries added as the DEC C server build
  * surfaces each one for real - see vms/PORTING.md. Discovered empirically,
@@ -34,6 +35,17 @@
  * "incomplete type" wherever a member of it is actually used, e.g.
  * loginrec.h's union login_netinfo) - fake-rfc2553.h's own complete
  * definition (processed later, from includes.h) is needed instead. */
+
+/* UCX's accept()/getnameinfo() etc reject an *addrlen input bigger than
+ * what they expect for the real address family - confirmed directly on
+ * accept() ("invalid buffer length" - probes_pty/probe_accept.c, PORTING.md
+ * section 20) - sizeof(struct sockaddr_storage) (fake-rfc2553.h's 128-byte
+ * placeholder) is much bigger than struct sockaddr_in (16 bytes), the only
+ * family this IPv4-only port ever actually uses. netio.c's getaddrstring()
+ * already has a built-in accommodation for exactly this - cap the length
+ * passed to getnameinfo() down to sizeof(sockaddr_in)/sockaddr_in6 once
+ * ss_family is known - it just needs this define to switch it on. */
+#define HAVE_STRUCT_SOCKADDR_STORAGE_SS_FAMILY 1
 
 /* DEC C's RTL <string.h> already declares basename() (with a different,
  * non-const first parameter) - compat.h's own extern for it conflicts

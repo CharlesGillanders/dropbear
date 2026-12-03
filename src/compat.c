@@ -152,7 +152,17 @@ strlcat(char *dst, const char *src, size_t siz)
 }
 #endif /* HAVE_STRLCAT */
 
-#ifndef HAVE_DAEMON
+#ifdef __VMS
+/* No fork()/setsid() to daemonize with (probes/rtl/), and no real
+ * backgrounding/detach model this needs to match on VMS anyway - the
+ * caller (svr-main.c's main_noinetd(), section 20) only calls this when
+ * NOT given -F, and treats any non-negative return as success. */
+int daemon(int nochdir, int noclose) {
+	(void)nochdir;
+	(void)noclose;
+	return 0;
+}
+#elif !defined(HAVE_DAEMON)
 /* From NetBSD - daemonise a process */
 
 int daemon(int nochdir, int noclose) {

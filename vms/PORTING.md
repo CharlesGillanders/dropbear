@@ -1231,3 +1231,138 @@ verify it the way every other piece of this port has been verified.
 **Housekeeping:** the UCX service and `DROPBEAR_RUN.COM` are left pointing at the real
 `DROPBEAR.EXE` (not the diagnostic probe), `Active:`/connection-limit state reset, ready for
 whoever picks up the `select()` problem next.
+
+## 20. Phase 3: switching to a self-listening server, and the first successful SSH login (2026-12-03)
+
+**Status: done. A real SSH client, over the network, through the NAT, completed a full
+handshake against `DROPBEAR.EXE` running on the real VAX** - version exchange, KEXINIT
+algorithm negotiation, Diffie-Hellman key exchange, RSA host-key verification (the client
+wrote it to its own `known_hosts`), and authentication negotiation, ending in the correct,
+expected `Permission denied (publickey)` for a user with no matching key. This is the
+milestone section 19 was building toward - reached by abandoning `INETD_MODE` (sections
+17-19's design) for `NON_INETD_MODE` instead, once section 19's `select()`-on-`ENOTSOCK`
+finding turned out to be only the first of several UCX-specific gaps along a completely
+different mechanism.
+
+### Why `INETD_MODE` was abandoned, confirmed by direct measurement
+
+Section 19 found that UCX's auxiliary-server connection handoff isn't a real BSD socket -
+`select()` fails with `ENOTSOCK` on it. The natural question before redesigning anything:
+is that specific to the handoff mechanism, or does UCX's `select()`/`accept()` just not work
+properly in general? Answered directly with two small probes
+(`probes_pty/probe_accept.c`, `probes_pty/probe_listen_select.c`), run against a socket
+this process created and `accept()`ed **itself** (`socket()`/`bind()`/`listen()`/`accept()`,
+no auxiliary server involved):
+
+| Call (on a self-accepted socket) | Result |
+| --- | --- |
+| `getsockname()` | works |
+| `select()` on the listening socket, no pending connection | correctly blocks/returns not-ready |
+| `select()` on the accepted connection | works |
+| `accept()` itself | works - **once the `*addrlen` bug below was found and fixed** |
+
+Everything works on a self-accepted socket. The problem genuinely is the auxiliary-server
+handoff specifically, not UCX's sockets in general - so the fix is to stop using that
+handoff: Dropbear listens for its own connections (`NON_INETD_MODE`), the design sections
+17-19 deliberately avoided because of no `fork()` (section 3). Avoided a different way
+instead: `DEBUG_NOFORK` (upstream's own GDB-debugging flag, "run with no forking of child
+processes... pass -F as well") takes the "child" branch of the accept loop unconditionally,
+in the same process, handling exactly one connection and then exiting - no `fork()` needed.
+Something external then restarts the listener for the next connection (a DCL loop around
+`DROPBEAR "-F" "-R"`, not yet made a permanent startup job - see open items).
+
+`vms/localoptions.h`: `NON_INETD_MODE 1` / `INETD_MODE 0` / `DEBUG_NOFORK 1`.
+
+### Four more real bugs, each found by direct measurement, each a small `#ifdef __VMS` fix
+
+1. **No `getaddrinfo()` at all** (`ENOSYS`, confirmed directly -
+   `probes_pty/probe_getaddrinfo.c` - despite `freeaddrinfo()`/`getnameinfo()`/
+   `gai_strerror()` being present, section 1's probe table). `netio.c`'s `dropbear_listen()`
+   only ever needs one numeric-port, IPv4, loopback-or-every-interface address - built that
+   one `addrinfo` node by hand under `__VMS` instead of calling `getaddrinfo()` at all.
+2. **`daemon()` needed a real symbol for the first time.** `vms/config.h` had deliberately
+   left `HAVE_DAEMON` defined to skip `compat.c`'s own `fork()`/`setsid()`-based fallback
+   (section 18) - fine while `NON_INETD_MODE 0` meant nothing called it, but
+   `main_noinetd()`'s startup path does call it (unless given `-F`) once `NON_INETD_MODE 1`.
+   `compat.c` now has its own `#ifdef __VMS` no-op `daemon()` (nothing to background into
+   in the first place) *ahead of* the `HAVE_DAEMON`-guarded fallback, and `HAVE_DAEMON` is
+   no longer defined in `vms/config.h` (it would skip the new VMS version too).
+3. **`accept()`/`getnameinfo()` reject an `*addrlen` input bigger than the real address
+   family's struct size** - confirmed directly, `errno` decoding to `"invalid buffer
+   length"` (`probes_pty/probe_accept.c`, passing `sizeof(struct sockaddr_storage)` - 128
+   bytes, `fake-rfc2553.h`'s IPv6-sized placeholder - instead of the real `sockaddr_in`,
+   16 bytes, this IPv4-only port actually uses). This was the one that looked most like a
+   bug *in this port's own new code* rather than a UCX quirk, and took the longest to
+   isolate: the symptom was a **tight busy-loop** (`select()` on the listening socket
+   correctly reports a connection pending - there genuinely is one - but `accept()` fails
+   to ever dequeue it, so `select()` keeps reporting it forever), easy to initially mistake
+   for slow RSA/DH computation (which *also* produces a CPU-pegged, low-I/O process - the
+   two needed watching the actual I/O-count trend, not just CPU time, to tell apart; see
+   the timing section below). Fixed at the one call site that matters at runtime
+   (`svr-main.c`'s `accept()`, hardcoded to `sizeof(struct sockaddr_in)` under `__VMS`) and
+   properly for any future caller of `netio.c`'s `get_socket_address()`/`getaddrstring()`
+   (defining `HAVE_STRUCT_SOCKADDR_STORAGE_SS_FAMILY`, an accommodation already built into
+   `getaddrstring()` upstream for exactly this kind of platform, just never switched on).
+4. **A real `pipe()` mixed into the same `select()` fd_set as a real socket fails the
+   whole call with `ENOTSOCK`** - confirmed directly once a real connection's `childsock`
+   joined `common-session.c`'s `ses.signal_pipe` (a genuine `pipe()`, used for internal
+   wakeups) in the same `select()`. The exact same class of problem sections 16-17 already
+   solved once for the pty's own self-pipe (a loopback TCP socket pair instead of a real
+   Unix pipe, since VMS has neither `socketpair()` nor `AF_UNIX` either) - `vms_pty.c`'s
+   `make_selfpipe()` is now exposed as `vms_make_selfpipe()` (`vms/vms_pty.h`) and reused
+   directly for `ses.signal_pipe` under `__VMS`, rather than writing a second copy of the
+   same mechanism.
+5. **VMS file specs don't allow a second `.`, and VMS has no Unix `link()`.**
+   `gensignkey.c`'s atomic host-key-write idiom (write to `name.tmpPID`, hard-link over the
+   real name, unlink the temp) hit `"file specification syntax error"` on the temp name
+   itself the first time a key actually had to be *regenerated* (not just loaded) during
+   this phase's testing - a repeatedly-interrupted earlier generation (this session's own
+   `STOP/ID` kills, mid-write) had left a corrupt key file, so `readhostkey()` failed and
+   `signkey_generate()` ran for real for the first time. Skips straight to the same
+   direct-write fallback upstream already has for systems without proper hard-link support
+   (`EPERM`/`EACCES`/`ENOSYS`) - non-atomic, acceptable here (a single-user hobby VAX, no
+   concurrent key generation to race).
+
+### Real timing on this VAX, measured directly (and how to tell it apart from a hang)
+
+With a full cold start (no host key yet, empty-ish entropy pool state) - host key
+generation (RSA-2048) plus one full DH-group14-sha256 key exchange with RSA-sha256 signing
+together take **roughly 8 minutes** on this emulated VAX; with an already-generated host
+key, the DH exchange plus signing alone was measured at **about 3:48**. Both are far past
+section 9's `"≈32s emulator"` estimate for the key-exchange math alone - that number
+predates this testing and, on reflection, most likely didn't account for RSA's
+exponent-blinding side-channel countermeasure (section 18's `UINT64_MAX` fix touched this
+code without re-measuring it) stacked on top of DH's own modexp. **Not investigated
+further this pass** - correctness mattered more than speed for reaching a first login, and
+a slow-but-working login is a sound place to stop before any more speed work. Distinguishing
+"still genuinely computing" from "stuck" by eye, with nothing but `SHOW SYSTEM`, needs
+**both** figures, not just CPU time: a real `mp_exptmod()` run shows climbing CPU time with
+an essentially **flat I/O count** (bignum math does no I/O); the `accept()` busy-loop bug
+above showed climbing CPU time **and** a fast-climbing I/O count (each failed retry is a
+real syscall) - the two look identical on CPU time alone, and only the I/O trend tells them
+apart without adding logging.
+
+### Housekeeping
+
+The UCX `DROPBEAR_SSH` auxiliary-server service (sections 18-19) is disabled, not removed
+(`UCX DISABLE SERVICE DROPBEAR_SSH`) - no longer used, but left in the service database in
+case it's wanted again for comparison. `vms/probes_pty/probe_inetd.c`, `probe_netio.c`,
+`probe_accept.c`, `probe_listen_select.c`, `probe_getaddrinfo.c`, `probe_gettimeofday.c` are
+the standalone diagnostics behind every finding above and in section 19 - kept as a record
+of what was actually measured, same as every earlier probe in this port.
+
+### Still open
+
+- **Make the listener restart permanent.** Right now, serving a second connection means
+  manually re-running `DROPBEAR "-F" "-R"` (via `SPAWN` or interactively) after the first
+  one ends - needs a real supervising loop (a DCL command procedure restarting it forever,
+  run as a detached/batch job from `SYSTARTUP_VMS.COM` or similar), not yet built.
+- **`DBRANDOM_SEED` logical name only defined for the current boot** (section 19) - still
+  needs making permanent for a real deployment.
+- Everything already open from sections 17-19 that this phase didn't touch: `PTD$CANCEL`,
+  the pty write-retry busy-loop, real exit-status propagation, window size/`IO$_SETMODE`,
+  non-pty command execution, the unverified `TCP_NODELAY` value.
+- **A real authenticated login, exercising the pty mechanism (sections 13-17) end to end
+  for the first time with a genuine connection** - this phase only exercised KEX/auth
+  negotiation up to the point of key-based rejection; nothing has yet driven a session
+  through to `ptycommand()`/`LOGINOUT` on a real connection. The natural next milestone.

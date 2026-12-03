@@ -573,7 +573,37 @@ int dropbear_listen(const char* address, const char* port,
 		}
 		hints.ai_flags = AI_PASSIVE;
 	}
+#ifdef __VMS
+	/* No getaddrinfo() at all on this VAX's TCP/IP stack (confirmed,
+	 * ENOSYS - probes_pty/probe_getaddrinfo.c, PORTING.md section 20),
+	 * even though freeaddrinfo()/getnameinfo()/gai_strerror() are present
+	 * (section 1's probe table). Dropbear only ever calls this to listen
+	 * on a single numeric port, IPv4, on either loopback or every
+	 * interface - build that one addrinfo node by hand instead. */
+	{
+		static struct sockaddr_in vms_listen_addr;
+		static struct addrinfo vms_listen_ai;
+		memset(&vms_listen_addr, 0, sizeof(vms_listen_addr));
+		vms_listen_addr.sin_family = AF_INET;
+		vms_listen_addr.sin_port = htons((unsigned short)atoi(port));
+		if (address) {
+			vms_listen_addr.sin_addr.s_addr = inet_addr(address);
+		} else if (hints.ai_flags & AI_PASSIVE) {
+			vms_listen_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+		} else {
+			vms_listen_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		}
+		memset(&vms_listen_ai, 0, sizeof(vms_listen_ai));
+		vms_listen_ai.ai_family = AF_INET;
+		vms_listen_ai.ai_socktype = SOCK_STREAM;
+		vms_listen_ai.ai_addrlen = sizeof(vms_listen_addr);
+		vms_listen_ai.ai_addr = (struct sockaddr *)&vms_listen_addr;
+		res0 = &vms_listen_ai;
+		err = 0;
+	}
+#else
 	err = getaddrinfo(address, port, &hints, &res0);
+#endif
 
 	if (err) {
 		if (errstring != NULL && *errstring == NULL) {
@@ -662,10 +692,13 @@ int dropbear_listen(const char* address, const char* port,
 		nsock++;
 	}
 
+#ifndef __VMS
+	/* res0 is a static, not heap-allocated under __VMS - nothing to free. */
 	if (res0) {
 		freeaddrinfo(res0);
 		res0 = NULL;
 	}
+#endif
 
 	if (nsock == 0) {
 		if (errstring != NULL && *errstring == NULL) {

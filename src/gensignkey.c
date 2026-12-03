@@ -103,6 +103,18 @@ int signkey_generate(enum signkey_type keytype, int bits, const char* filename, 
 	key = NULL;
 	buf_setpos(buf, 0);
 
+#ifdef __VMS
+	/* The temp-file-then-link() dance below is a Unix atomic-rename
+	 * idiom: VMS file specs don't allow a second "." (confirmed directly:
+	 * "FOO.DAT.tmp12345" is a "file specification syntax error", not
+	 * just an unlikely name - PORTING.md section 20) and VMS has no
+	 * Unix-style link() either. Falls straight to the same direct-write
+	 * fallback upstream already uses when hard links aren't available
+	 * (EPERM/EACCES/ENOSYS below) - non-atomic, acceptable for a
+	 * single-user hobby VAX with no concurrent key generation to race. */
+	ret = buf_writefile(buf, filename, skip_exist);
+	goto out;
+#else
 	fn_temp = m_malloc(strlen(filename) + 30);
 	snprintf(fn_temp, strlen(filename)+30, "%s.tmp%d", filename, getpid());
 	ret = buf_writefile(buf, fn_temp, 0);
@@ -132,6 +144,7 @@ int signkey_generate(enum signkey_type keytype, int bits, const char* filename, 
 	/* ensure directory update is flushed to disk, otherwise we can end up
 	with zero-byte hostkey files if the power goes off */
 	fsync_parent_dir(filename);
+#endif /* __VMS */
 
 out:
 	if (buf) {
