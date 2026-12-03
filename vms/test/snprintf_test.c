@@ -1,7 +1,7 @@
 /* snprintf_test.c - compare vms_snprintf's vsnprintf/snprintf against the
  * platform's real ones (on the PC) or against known-good output copied from
  * the PC run (on the VAX, where there is nothing to compare against for
- * %lld etc.). Covers every conversion Dropbear's src/*.c actually passes. */
+ * %lld etc.). Covers every conversion Dropbear's C sources actually pass. */
 #include <stdio.h>
 #include <string.h>
 #include "stdint.h"   /* each .c is preprocessed independently: this is what

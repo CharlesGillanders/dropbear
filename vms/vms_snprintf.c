@@ -1,7 +1,7 @@
 /* vms_snprintf.c - snprintf/vsnprintf for OpenVMS VAX (DEC C V6.4 has neither).
  *
  * Scoped to what Dropbear 2026.94 actually passes through vsnprintf (grepped
- * across src/*.c): flags - + space 0 #; a numeric (not '*') width and
+ * across Dropbear's C sources): flags - + space 0 #; a numeric (not '*') width and
  * precision; length modifiers l and ll; conversions d i u o x X c s p %.
  * No floating point (%f/%e/%g): Dropbear's one use of %f is a direct
  * fprintf(stderr,...) in the TRACE() macro, which compiles to nothing when
