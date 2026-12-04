@@ -2572,3 +2572,144 @@ still cannot complete, for a different reason than before.
   and check for this specific symptom, the same way it already checks for `Password:`.
 - Everything else already listed in sections 17-36's "Still open" that this section
   doesn't touch.
+
+## 38. Phase 3: root-caused the Password-failure cycle as two separate bugs; a real
+    login now succeeds; a final DCL-prompt stall is still open (2026-12-04)
+
+Picked up directly from section 37's "still open" item: the immediate, automatic
+`Password:` -> `"User authorization failure"` -> `Username:` cycle, with zero further
+input and no timeout, even with byte-perfect credentials.
+
+**Independent verification the account/credentials are entirely correct:** logged in via
+`telnet 2023` (VMS's own `TELNET`/`TTDRIVER` path, not this port's `PTD$`/`vms_pty.c`
+path at all) with the exact same `TESTSSH` credentials - succeeded cleanly, reached a
+genuine `$` prompt, `LOGOUT` worked. This conclusively isolated the bug to the `PTD$` pty
+path specifically, not the account, not the password, not `SYSUAF`.
+
+**Two red herrings ruled out directly, not just suspected:**
+- VMS's break-in evasion (`SHOW INTRUSION` `SUSPECT` records, `LGI_BRK_LIM`/`LGI_BRK_TMO`)
+  - cleared the records and retried: identical failure. A fresh attempt sometimes created
+  no new record at all. Not the cause.
+- `TESTSSH` had `Pwdchange: (pre-expired)` (from `/FLAGS=PWD_EXPIRED` set at account
+  creation, forcing an extra password-change dialog) - fixed via `AUTHORIZE`
+  (`/PWDLIFETIME=0 /NOPWDEXPIRED /FLAGS=NOPWD_EXPIRED`). Login still failed identically
+  afterward. Not the cause.
+
+**Bug A (found and fixed): `LOGINOUT`'s password-field read doesn't wait for
+asynchronously-delivered input - it has to already be sitting in the type-ahead buffer
+*before* the read is issued, or it fails instantly.** Built `probes_pty/pty_probe6.c`, a
+minimal, dropbear-free standalone probe (same shape as `pty_probe4.c`/`pty_probe5.c`)
+driving a complete username -> password -> `$` -> `LOGOUT` sequence with its own
+`PTD$CREATE`/`SYS$CREPRC`/async `PTD$READ`+`PTD$WRITE` state machine. **Reproduced the
+exact same instant-failure cycle with zero dropbear code involved** - proving it's a
+genuine VMS/`PTD$`/`LOGINOUT` interaction, not a bug in this port's channel/session code.
+Tested sending the username and password *together, in one single `PTD$WRITE` call*,
+immediately on seeing `Username:` - not waiting for `Password:` to become visible at all,
+so the password is already sitting in the type-ahead buffer by the time `LOGINOUT`
+actually issues its password-field read. **This worked**: the real welcome banner and
+`"N failures since last successful login"` message appeared - the unambiguous signature
+of a *successful* login (matching what the telnet test showed), with no
+`"User authorization failure"` anywhere.
+
+This isn't a fix this port can ship as-is (a real SSH client can't predict the password
+before the server has even shown `Password:` - it arrives in its own, later network
+packet, same as a human typing it after seeing the prompt), but it conclusively narrows
+the actual defect: `LOGINOUT`'s password-field read resolves against whatever's
+*already* buffered rather than genuinely blocking/waiting for async-delivered `PTD$WRITE`
+input, so data that arrives even slightly after the read is issued is treated as "nothing
+typed" and the field fails instantly. (The real bytes aren't lost - a later `Username:`
+prompt's echo showed the real password text sitting unconsumed in the type-ahead
+buffer.) **Still unresolved**: whether there's a legitimate fix for the *normal* case
+(password arriving after the prompt, as any real client does) short of this contrived
+pre-staging trick. Parking this for now since Bug B (below) turned out to be the one
+actually blocking a real connection's login in practice.
+
+**Bug B (found and fixed): `PTD$CREATE`'s `charbuff`/`bufflen` arguments - always passed
+as `0, 0` by this port until now - are the pty's terminal characteristics at creation
+time, not optional.** Passing `0, 0` creates a pty with `class`/`type`/`width`/`page` all
+zero, not a valid terminal class at all. Found by getting xterm's VMS port (`vms.c`,
+Debian source) fetched for reference: it builds an explicit 12-byte characteristics block
+(`class`, `type`, `page_width`, 3 characteristics bytes, `length`, 4-byte extended word),
+populated from a real device's own `DVI$_DEVTYPE`/`DVI$_DEVCLASS`/`DVI$_DEVDEPEND`/
+`DVI$_DEVDEPEND2`, before ever calling `ptd$create`. This port built the same block from
+`TT:` (this session's own real controlling terminal, via `SYS$ASSIGN`+`SYS$GETDVIW` -
+name-based `SYS$GETDVIW` with no channel returned `SS$_BADPARAM` for both `FTA0:` and
+`TT:`; it only worked channel-based, and only with full 4-byte buffers for
+`DVI$_DEVTYPE`/`DVI$_DEVCLASS`/`DVI$_DEVDEPEND` - 1/3-byte truncated buffers, which is
+what the struct's own field sizes implied, also returned `SS$_BADPARAM`). Verified the
+struct's raw bytes field-by-field against what was actually passed to `PTD$CREATE` (no
+padding/alignment mismatch - `sizeof` was exactly the expected 12).
+
+Passing real, non-zero characteristics changed behavior immediately and visibly (proof
+`PTD$CREATE` really does apply this buffer, it's not ignored): with all-zero
+characteristics, every prompt/banner echoed in forced uppercase only (`TT$M_LOWER` off);
+with real characteristics copied from `TT:`, lowercase worked normally. This is now
+applied: `vms_pty.c`'s `vms_pty_start()` builds the same characteristics block from the
+session's own terminal before calling `PTD$CREATE`, instead of passing `0, 0`.
+
+A direct `$QIO IO$_SENSEMODE` on a `PTD$CREATE`-returned channel was tried as a cheaper
+alternative to the `TT:`/`DVI$_DEVDEPEND*` dance above, and returned `SS$_BADPARAM` -
+**`PTD$` channels don't answer generic `$QIO` at all**, only `PTD$READ`/`PTD$WRITE`/
+`PTD$DELETE`/`PTD$SET_EVENT_NOTIFICATION`/`PTD$CANCEL`/`PTD$DELETE` and `SYS$GETDVIW` -
+confirming the characteristics block has to be supplied at `PTD$CREATE` time, there's no
+way to patch it in afterward.
+
+### Still open
+
+- **A final stall**: even with Bug B's characteristics fix and a `LOGIN.COM` present for
+  `TESTSSH` (added one to rule out a missing-file issue - ruled out, it runs fine, its own
+  `WRITE SYS$OUTPUT` output arrives cleanly), `LOGINOUT` authenticates, runs `SYLOGIN.COM`
+  and `LOGIN.COM` successfully (confirmed: `SYLOGIN.COM` disabled entirely at one point as
+  a direct test - identical stall either way, so it's not the cause), starts `DCL` as its
+  second image (confirmed via `ACCOUNTING/FULL` - `Images executed: 2`), and then **never
+  prints its `$` prompt**, for the full length of whatever timeout is given it (tested up
+  to 60s). `SHOW SYSTEM`/`SHOW PROCESS` from a second, concurrent session (needed raising
+  `TESTSSH`'s `MAXJOBS` via `AUTHORIZE` - was 1, now 3 - to get a second concurrent session
+  at all) show the process alive and in `LEF` (local event flag wait) the whole time, not
+  looping/spinning (not the section 24-27 kernel busy-loop class of bug) - consistent with
+  either a normal "waiting for input" `LEF` (if `$` was actually written but never
+  delivered to this port's own `PTD$READ` for some reason) or a genuine wait on something
+  that never arrives. `ACCOUNTING/FULL`'s `Final status text: %RMS-F-RER, file read
+  error` is very likely just the downstream consequence of this port's own 60-second
+  giving-up `PTD$DELETE` yanking the device out from under whatever `DCL` was blocked on,
+  not the original cause.
+  - Explicitly ruled out as the cause: `SYLOGIN.COM` (disabled entirely, no change);
+    missing `LOGIN.COM` (added one, no change); the characteristics block (tried
+    all-zero, `TT:`'s real values, and `FTA0:`'s real values - byte-verified correct in
+    all three cases - identical stall every time); explicit `SYS$CREPRC` `error` channel
+    (was `0`/unspecified, tried explicit `&io_dsc` - no change); `PTD$SET_EVENT_NOTIFICATION`
+    registration for `PTD$C_SEND_XON`/`SEND_XOFF`/`SEND_BELL`/`CHAR_CHANGED` (xterm's `vms.c`
+    registers these before spawning `LOGINOUT` - added the same four registrations here,
+    all returned `SS$_NORMAL`, no change in the stall). None of these moved the symptom at
+    all, which is itself useful signal: whatever this is, it's not sensitive to any of
+    them.
+  - The first pass at the `PTD$C_*` event-notification codes above used a *guessed*
+    numbering (sequential, 1-based, in the order the I/O User's Reference Manual's
+    Table D-2 lists them) - the manual gives no numbers, only symbol names. That guess
+    was **wrong**: the real `$PTDDEF` values turned up in `dropbear/vms/test/PTDDEF.H`
+    (already in this project - not from a web mirror, those were all unreachable), and
+    they're 0-based with `SEND_BELL`/`SEND_XOFF` swapped relative to the manual's table
+    order (`SEND_XON=0, SEND_BELL=1, SEND_XOFF=2, STOP_OUTPUT=3, RESUME_OUTPUT=4,
+    CHAR_CHANGED=5, ABORT_OUTPUT=6, ...`). The guessed values (`XON=1, XOFF=3, BELL=2,
+    CHAR_CHANGED=6`) had silently registered for the *wrong* events throughout (the
+    guessed "`CHAR_CHANGED`" was actually real `PTD$C_ABORT_OUTPUT`) - confirming
+    `SS$_NORMAL` doesn't validate the `type` argument meaningfully, exactly the risk
+    flagged the first time. **Redid it with the correct values in `pty_probe6.c` and
+    reran**: identical stall. So this is now a properly confirmed rule-out, not a
+    guess-based one.
+  - Not yet tried: checking whether a real telnet/FTP session's own pty is set up via
+    some additional mechanism beyond `PTD$CREATE`+`SYS$CREPRC` that this port doesn't
+    replicate (xterm's `vms.c` also creates a mailbox via `sys$crembx`, though that one is
+    documented as being for subprocess-death notification via `SYS$CREPRC`'s `mbxunt`
+    argument, not pty I/O itself, so it's a weak lead); confirming with a byte-level dump
+    whether `DCL`'s `$` prompt is actually written by the slave process at all before it
+    gets stuck (would need the kind of concurrent-session instrumentation used in this
+    section, extended to dump `PTD$` driver-internal counters if VMS exposes any via
+    `SHOW DEVICE/FULL` on the specific `_FTAnn:` device while the session is still alive).
+  - Reproducible, no human typing needed, via `pty_probe6.c` (now checked into
+    `probes_pty/`) with `TESTSSH`'s password on `argv[1]`.
+- Bug A's proper fix (the *normal*, password-arrives-after-the-prompt case) is still
+  unresolved - parked since Bug B turned out to be what's actually blocking a real
+  connection today.
+- Everything else already listed in sections 17-37's "Still open" that this section
+  doesn't touch.

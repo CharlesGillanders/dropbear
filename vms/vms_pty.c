@@ -39,6 +39,24 @@
 
 #define MY_DVI_DEVNAM 32   /* DVI$_DEVNAM - PORTING.md section 14 */
 
+/* PORTING.md section 38: PTD$CREATE's characteristics block. Hardcoded
+ * from a real FTA0: device's own DVI$_DEVTYPE/DEVCLASS/DEVDEPEND/
+ * DEVDEPEND2 (captured via probes_pty/pty_probe6.c, byte-verified against
+ * what actually got passed to PTD$CREATE) rather than queried live here:
+ * this server runs detached, with no real controlling terminal of its
+ * own to query sensibly. Passing 0,0 instead (what this port did before)
+ * creates a pty with class=type=width=page=0 - not a valid terminal
+ * class at all, confirmed to force uppercase-only echo (TT$M_LOWER off)
+ * and implicated (though not proven solely responsible - see section 38's
+ * "Still open") in the final post-login DCL stall. */
+struct vms_tt_chars {
+    unsigned char tt_class, tt_type;
+    short tt_page_width;
+    unsigned char tt_characteristics[3];
+    unsigned char tt_length;
+    int tt_extended;
+};
+
 int PTD$CREATE(unsigned short *chan, unsigned long acmode, void *charbuff,
                unsigned short bufflen, void *astadr, unsigned long astprm,
                unsigned long ast_acmode, void *inadr);
@@ -264,7 +282,19 @@ VmsPty *vms_pty_create(char *devname, unsigned devname_len)
     inadr[0] = aligned_start;
     inadr[1] = aligned_start + IOBUF_PAGES * PAGE_SIZE - 1;
 
-    status = PTD$CREATE(&pty->chan, 0, 0, 0, 0, 0, 0, inadr);
+    {
+        struct vms_tt_chars tt_chars;
+        memset(&tt_chars, 0, sizeof(tt_chars));
+        tt_chars.tt_class = 66;
+        tt_chars.tt_type = 0;
+        tt_chars.tt_characteristics[0] = 0xA0;
+        tt_chars.tt_characteristics[1] = 0x12;
+        tt_chars.tt_characteristics[2] = 0x00;
+        tt_chars.tt_extended = 0x00001002;
+        tt_chars.tt_page_width = 80;
+        tt_chars.tt_length = 24;
+        status = PTD$CREATE(&pty->chan, 0, &tt_chars, sizeof(tt_chars), 0, 0, 0, inadr);
+    }
     if (!(status & 1)) {
         dropbear_log(LOG_WARNING, "vms_pty_create: PTD$CREATE failed, status=%%X%08lX",
                      (unsigned long)status);

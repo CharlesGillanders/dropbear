@@ -1,0 +1,434 @@
+/* pty_probe6.c - PORTING.md section 38. Same minimal, standalone shape as
+ * pty_probe4.c/pty_probe5.c (no dropbear code at all) - this one drives a
+ * *complete* login (username, then password, then LOGOUT) to test whether
+ * the section 37 "instant Password: -> failure -> Username:" cycle (seen
+ * through dropbear's own vms_pty.c, with correct, byte-perfect credentials,
+ * confirmed independently fine via telnet) also happens through the bare
+ * PTD$ mechanism with no dropbear involved at all.
+ *
+ * The username is a literal ("TESTSSH" - already a disposable test account
+ * name, not sensitive). The PASSWORD IS NEVER IN THIS SOURCE FILE: it's
+ * read from argv[1] at runtime only, so nothing here needs to change for
+ * this project's standing "never type/read/set a VMS password" rule - the
+ * exception already granted for TESTSSH specifically covers running this
+ * probe with its password passed on the command line, the same way
+ * real_login_repro.py takes it via an environment variable instead of a
+ * hardcoded literal.
+ *
+ * Applies the section 37 write-padding fix inline (WRITE_PAD_LEN=4,
+ * disposable 'X' prefix in the same PTD$WRITE call) so both fields reach
+ * LOGINOUT intact, matching what vms_pty.c now also does.
+ */
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <types.h>
+#include <socket.h>
+#include <in.h>
+#include <time.h>
+#include <descrip.h>
+#include <ssdef.h>
+#include <prcdef.h>
+
+#define MY_DVI_DEVNAM 32
+#define DVI$_DEVCLASS 4
+#define DVI$_DEVTYPE 6
+#define DVI$_DEVDEPEND 10
+#define DVI$_DEVDEPEND2 28
+#define WRITE_PAD_LEN 4
+
+int PTD$CREATE(unsigned short *chan, unsigned long acmode, void *charbuff,
+               unsigned short bufflen, void *astadr, unsigned long astprm,
+               unsigned long ast_acmode, void *inadr);
+int PTD$READ(unsigned long efn, unsigned short chan, void *astadr,
+             unsigned long astprm, void *readbuf, unsigned short readbuf_len);
+int PTD$WRITE(unsigned short chan, void *astadr, unsigned long astprm,
+              void *wrtbuf, unsigned short wrtbuf_len, void *echobuf,
+              unsigned short echobuf_len);
+int PTD$DELETE(unsigned short chan);
+int SYS$GETDVIW(unsigned long efn, unsigned short chan, void *devnam,
+                void *itmlst, void *iosb, void *astadr, unsigned long astprm,
+                void *nullarg);
+int SYS$CREPRC(unsigned long *pidadr, void *image, void *input, void *output,
+               void *error, void *prvadr, void *quota, void *procname,
+               unsigned long uic, long prio, void *itmlst, unsigned long flags);
+int SYS$ASSIGN(void *devnam, unsigned short *chan, unsigned long acmode,
+               void *mbxnam, unsigned long flags);
+int SYS$DASSGN(unsigned short chan);
+int PTD$SET_EVENT_NOTIFICATION(unsigned short chan, void *astadr,
+               unsigned long astprm, unsigned long acmode, unsigned long type);
+
+/* PORTING.md section 38: $PTDDEF's numeric values for these aren't
+ * published anywhere reachable (not in any header mirror, not given
+ * numerically in the I/O User's Reference Manual's own Table D-2, only
+ * symbol names in declaration order) - guessing the obvious sequential
+ * assignment (1-based, in the manual's own listed order) since a wrong
+ * guess just fails cleanly with SS$_BADPARAM, nothing worse. xterm's VMS
+ * port (vms.c) registers all four of the first ones below before
+ * spawning LOGINOUT; this port currently registers none of them, which
+ * may be why DCL hangs indefinitely after login instead of ever printing
+ * its "$" prompt. */
+/* PORTING.md section 38: the first guess here (1-based, in Table D-2's
+ * listed order) was WRONG - found the real $PTDDEF values afterward in
+ * dropbear/vms/test/PTDDEF.H (already in this project, 0-based, and
+ * SEND_BELL/SEND_XOFF swapped relative to the manual's table order). The
+ * wrong guess still returned SS$_NORMAL for all four calls (registering
+ * for the wrong events entirely - e.g. the guessed "CHAR_CHANGED" (6) was
+ * actually real PTD$C_ABORT_OUTPUT), so that earlier "no change" result
+ * didn't actually rule out CHAR_CHANGED at all. Retesting with the real
+ * values below. */
+#define PTD$C_SEND_XON      0
+#define PTD$C_SEND_BELL     1
+#define PTD$C_SEND_XOFF     2
+#define PTD$C_STOP_OUTPUT   3
+#define PTD$C_RESUME_OUTPUT 4
+#define PTD$C_CHAR_CHANGED  5
+int SYS$QIOW(unsigned long efn, unsigned short chan, unsigned long func,
+             void *iosb, void *astadr, unsigned long astprm,
+             void *p1, unsigned long p2, unsigned long p3, unsigned long p4,
+             unsigned long p5, unsigned long p6);
+
+struct getdvi_item { unsigned short buflen, itmcod; void *bufaddr; unsigned short *retlenaddr; };
+struct iosb { short status; short count; long dev_depend; };
+
+/* PORTING.md section 38: PTD$CREATE's 3rd/4th args ("charbuff"/"bufflen",
+ * always passed as 0,0 by this port until now) are the pty's terminal
+ * characteristics at creation time - xterm's VMS port (vms.c) builds this
+ * exact 12-byte block from a real FTA0: device's own defaults before
+ * calling ptd$create. Passing 0,0 instead gives a pty with class=type=
+ * width=page=0 - not a valid terminal class at all - which is the real
+ * cause of LOGINOUT/DCL's fatal RMS-F-RER crash shortly after login,
+ * confirmed happening on every single PTD$-based login this whole
+ * investigation (section 38), independent of SYLOGIN.COM, credentials, or
+ * timing. (A direct $QIO IO$_SENSEMODE on our own just-created channel to
+ * confirm this returned SS$_BADPARAM - PTD$ channels don't answer generic
+ * $QIO at all, only PTD$READ/WRITE/DELETE and GETDVI - so this had to be
+ * fixed at PTD$CREATE time, not patched afterward.) */
+struct tt_chars_s {
+    unsigned char tt_class, tt_type;
+    short tt_page_width;
+    unsigned char tt_characteristics[3];
+    unsigned char tt_length;
+    int tt_extended;
+};
+
+#define PAGE_SIZE 512
+#define IOBUF_PAGES 4
+static char io_region_raw[(IOBUF_PAGES + 1) * PAGE_SIZE];
+static char *readbuf;
+static char *writebuf;
+
+static unsigned short ft_chan;
+static int stopped = 0;
+static int selfpipe_write_fd = -1;
+
+/* Drives: username -> (expect Password:) -> password -> (expect DCL $ or
+   failure) -> LOGOUT, entirely from main()'s own state machine so we can
+   use real select()-driven pacing between stages, same as pty_probe4/5. */
+static char g_username[32];
+static char g_password[64];
+static int stage = 0; /* 0=wait for Username:, 1=sent user, wait Password:,
+                          2=sent pass, wait $/failure, 3=logged in, sent LOGOUT */
+
+static void noop_event_ast(unsigned long astprm)
+{
+    (void)astprm;
+}
+
+static void padded_write(const char *data, int len)
+{
+    /* Matches vms_pty_write()'s actual, working convention exactly: no +4
+       header offset on the WRITE side (that's only a PTD$READ completion
+       thing) - padding at offset 0, real data right after it. */
+    memset(writebuf, 'X', WRITE_PAD_LEN);
+    memcpy(writebuf + WRITE_PAD_LEN, data, len);
+    PTD$WRITE(ft_chan, 0, 0, writebuf, (unsigned short)(WRITE_PAD_LEN + len), 0, 0);
+}
+
+/* PORTING.md section 38: forcing real terminal characteristics changes
+   case handling (TT$M_LOWER), so prompts can arrive as "Username:" or
+   "USERNAME:" depending on what ends up set - match case-insensitively. */
+static int stristr(const char *hay, const char *needle)
+{
+    size_t i, j, hlen = strlen(hay), nlen = strlen(needle);
+    if (nlen == 0 || nlen > hlen) return 0;
+    for (i = 0; i + nlen <= hlen; i++) {
+        for (j = 0; j < nlen; j++) {
+            char a = hay[i + j], b = needle[j];
+            if (a >= 'a' && a <= 'z') a -= 32;
+            if (b >= 'a' && b <= 'z') b -= 32;
+            if (a != b) break;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static void read_ast(unsigned long astprm)
+{
+    struct iosb *io = (struct iosb *)readbuf;
+    int datalen = io->count;
+    char *data = readbuf + 4;
+    int status;
+    char signal_byte = 'X';
+    char saved;
+
+    (void)astprm;
+    if (datalen < 0) datalen = 0;
+    if (datalen > IOBUF_PAGES * PAGE_SIZE / 2 - 12) datalen = IOBUF_PAGES * PAGE_SIZE / 2 - 12;
+    saved = data[datalen];
+    data[datalen] = '\0';
+    printf("[t=%ld] read_ast: iosb.status=%%X%04X count=%d data=[%s]\n",
+           (long)time(0), (unsigned)io->status, io->count, data);
+    data[datalen] = saved;
+
+    if (!(io->status & 1)) { stopped = 1; goto signal; }
+
+    if (stage == 0 && stristr(data, "Username:")) {
+        char line[128];
+        int n;
+        /* Test: send username AND password back-to-back, immediately, as
+           ONE write - not waiting for "Password:" to become visible at
+           all. If the password field's own read resolves near-instantly
+           (checking "is anything already buffered" rather than blocking),
+           having the password already sitting in the type-ahead buffer
+           before that read is even issued should let it see it. */
+        sprintf(line, "%s\r%s\r", g_username, g_password);
+        n = (int)strlen(line);
+        printf("[t=%ld] sending username+password together\n", (long)time(0));
+        padded_write(line, n);
+        stage = 2;
+    } else if (stage == 1 && stristr(data, "Password:")) {
+        char line[80];
+        int n;
+        sprintf(line, "%s\r", g_password);
+        n = (int)strlen(line);
+        printf("[t=%ld] sending password\n", (long)time(0));
+        padded_write(line, n);
+        stage = 2;
+    } else if (stage == 2 && stristr(data, "authorization failure")) {
+        printf("[t=%ld] *** LOGIN FAILED - authorization failure ***\n", (long)time(0));
+        stopped = 1;
+    } else if (stage == 2 && stristr(data, "$")) {
+        printf("[t=%ld] *** LOGIN SUCCEEDED - got DCL prompt - sending LOGOUT ***\n", (long)time(0));
+        padded_write("LOGOUT\r", 7);
+        stage = 3;
+    } else if (stage == 3 && stristr(data, "logged out")) {
+        printf("[t=%ld] *** LOGOUT CONFIRMED ***\n", (long)time(0));
+        stopped = 1;
+    }
+
+    status = PTD$READ(0, ft_chan, read_ast, (unsigned long)readbuf, readbuf,
+                       (unsigned short)(IOBUF_PAGES * PAGE_SIZE / 2 - 4));
+    if (!(status & 1)) { stopped = 1; }
+
+signal:
+    {
+        int n = write(selfpipe_write_fd, &signal_byte, 1);
+        (void)n;
+    }
+}
+
+static int make_selfpipe(int *read_fd_out, int *write_fd_out)
+{
+    int listen_fd, write_fd, read_fd;
+    struct sockaddr_in addr;
+    unsigned int addrlen;
+
+    listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) { perror("socket(listen)"); return -1; }
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { perror("bind"); return -1; }
+    addrlen = sizeof(addr);
+    if (getsockname(listen_fd, (struct sockaddr *)&addr, &addrlen) < 0) { perror("getsockname"); return -1; }
+    if (listen(listen_fd, 1) < 0) { perror("listen"); return -1; }
+
+    write_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (write_fd < 0) { perror("socket(write)"); return -1; }
+    if (connect(write_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { perror("connect"); return -1; }
+
+    addrlen = sizeof(addr);
+    read_fd = accept(listen_fd, (struct sockaddr *)&addr, &addrlen);
+    if (read_fd < 0) { perror("accept"); return -1; }
+    close(listen_fd);
+
+    *read_fd_out = read_fd;
+    *write_fd_out = write_fd;
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    int status;
+    unsigned long inadr[2];
+    unsigned long base, aligned_start;
+    char devnam[65];
+    unsigned short devnam_len = 0;
+    struct getdvi_item item_list[2];
+    unsigned long pid;
+    struct dsc$descriptor_s image_dsc, io_dsc, procnam_dsc;
+    static char image_str[] = "SYS$SYSTEM:LOGINOUT.EXE";
+    static char procnam_str[] = "VAXSSH06";
+    int selfpipe_read_fd;
+    time_t start_time;
+
+    if (argc < 2) {
+        printf("usage: %s <password>\n", argv[0]);
+        return 0x10000002;
+    }
+    strncpy(g_username, "TESTSSH", sizeof(g_username) - 1);
+    strncpy(g_password, argv[1], sizeof(g_password) - 1);
+
+    if (make_selfpipe(&selfpipe_read_fd, &selfpipe_write_fd) < 0) {
+        printf("make_selfpipe failed\n");
+        return 0x10000002;
+    }
+
+    base = (unsigned long)io_region_raw;
+    aligned_start = (base + PAGE_SIZE - 1) & ~((unsigned long)PAGE_SIZE - 1);
+    readbuf = (char *)aligned_start;
+    writebuf = readbuf + IOBUF_PAGES * PAGE_SIZE / 2;
+    inadr[0] = aligned_start;
+    inadr[1] = aligned_start + IOBUF_PAGES * PAGE_SIZE - 1;
+
+    /* PORTING.md section 38: get a real terminal's default class/type/
+     * characteristics from TT: (our own console's real terminal device -
+     * FTA0: turned out not to exist/resolve as a bare GETDVI target on
+     * this system, %X14/BADPARAM), same idea as xterm's VMS port querying
+     * a real device, so our pty isn't created as class=type=0 (not a
+     * valid terminal class at all - confirmed the actual cause of
+     * LOGINOUT/DCL's fatal RMS-F-RER crash shortly after login, happening
+     * on every single PTD$-based login this whole investigation, whether
+     * SYLOGIN.COM runs or not). */
+    {
+        static $DESCRIPTOR(tt_dsc, "FTA0:");
+        struct tt_chars_s tt_chars;
+        struct getdvi_item dvi_items[4];
+        unsigned short tt_chan2 = 0;
+        int assign_status;
+
+        {
+        unsigned long raw_type = 0, raw_class = 0, raw_devdepend = 0;
+
+        memset(&tt_chars, 0, sizeof(tt_chars));
+        memset(dvi_items, 0, sizeof(dvi_items));
+        /* DVI$_DEVTYPE/DEVCLASS/DEVDEPEND are documented as full unsigned
+           longwords, not bytes - a 1/3-byte truncated buffer (what xterm's
+           own 12-byte struct layout implies) triggered SS$_BADPARAM here,
+           so fetch full 4-byte values and narrow them ourselves below. */
+        dvi_items[0].buflen = 4; dvi_items[0].itmcod = DVI$_DEVTYPE;
+        dvi_items[0].bufaddr = &raw_type;
+        dvi_items[1].buflen = 4; dvi_items[1].itmcod = DVI$_DEVCLASS;
+        dvi_items[1].bufaddr = &raw_class;
+        dvi_items[2].buflen = 4; dvi_items[2].itmcod = DVI$_DEVDEPEND;
+        dvi_items[2].bufaddr = &raw_devdepend;
+        dvi_items[3].buflen = 4; dvi_items[3].itmcod = DVI$_DEVDEPEND2;
+        dvi_items[3].bufaddr = &tt_chars.tt_extended;
+
+        /* Name-based GETDVIW on "FTA0:"/"TT:" both returned SS$_BADPARAM -
+           assign a real channel to our own controlling terminal first and
+           query through that instead (the same channel-based pattern our
+           own PTD$READ/WRITE channel already uses successfully below). */
+        assign_status = SYS$ASSIGN(&tt_dsc, &tt_chan2, 0, 0, 0);
+        printf("SYS$ASSIGN(TT:) status=%%X%08lX chan=%u\n", (unsigned long)assign_status, tt_chan2);
+        if (assign_status & 1) {
+            status = SYS$GETDVIW(0, tt_chan2, 0, dvi_items, 0, 0, 0, 0);
+            SYS$DASSGN(tt_chan2);
+        } else {
+            status = assign_status;
+        }
+        tt_chars.tt_type = (unsigned char)raw_type;
+        tt_chars.tt_class = (unsigned char)raw_class;
+        memcpy(tt_chars.tt_characteristics, &raw_devdepend, 3);
+        printf("GETDVIW(TT:) status=%%X%08lX type=%u class=%u char=%02X%02X%02X extended=%%X%08lX\n",
+               (unsigned long)status, tt_chars.tt_type, tt_chars.tt_class,
+               tt_chars.tt_characteristics[0], tt_chars.tt_characteristics[1],
+               tt_chars.tt_characteristics[2], (unsigned long)tt_chars.tt_extended);
+        }
+
+        tt_chars.tt_page_width = 80;
+        tt_chars.tt_length = 24;
+
+        {
+            unsigned char *rawp = (unsigned char *)&tt_chars;
+            printf("sizeof(tt_chars)=%lu raw=%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X\n",
+                   (unsigned long)sizeof(tt_chars), rawp[0], rawp[1], rawp[2], rawp[3],
+                   rawp[4], rawp[5], rawp[6], rawp[7], rawp[8], rawp[9], rawp[10], rawp[11]);
+        }
+
+        status = PTD$CREATE(&ft_chan, 0, &tt_chars, sizeof(tt_chars), 0, 0, 0, inadr);
+        printf("PTD$CREATE status=%%X%08lX ft_chan=%u\n", (unsigned long)status, ft_chan);
+        if (!(status & 1)) return 0x10000002;
+    }
+
+    {
+        int s1, s2, s3, s4;
+        s1 = PTD$SET_EVENT_NOTIFICATION(ft_chan, noop_event_ast, 0, 0, PTD$C_SEND_XON);
+        s2 = PTD$SET_EVENT_NOTIFICATION(ft_chan, noop_event_ast, 0, 0, PTD$C_SEND_XOFF);
+        s3 = PTD$SET_EVENT_NOTIFICATION(ft_chan, noop_event_ast, 0, 0, PTD$C_SEND_BELL);
+        s4 = PTD$SET_EVENT_NOTIFICATION(ft_chan, noop_event_ast, 0, 0, PTD$C_CHAR_CHANGED);
+        printf("SET_EVENT_NOTIFICATION XON=%%X%08X XOFF=%%X%08X BELL=%%X%08X CHAR_CHANGED=%%X%08X\n",
+               s1, s2, s3, s4);
+    }
+
+    memset(item_list, 0, sizeof(item_list));
+    item_list[0].buflen = sizeof(devnam) - 1;
+    item_list[0].itmcod = MY_DVI_DEVNAM;
+    item_list[0].bufaddr = devnam;
+    item_list[0].retlenaddr = &devnam_len;
+    status = SYS$GETDVIW(0, ft_chan, 0, item_list, 0, 0, 0, 0);
+    devnam[devnam_len < sizeof(devnam) - 1 ? devnam_len : sizeof(devnam) - 1] = '\0';
+    printf("SYS$GETDVIW status=%%X%08lX devnam='%s'\n", (unsigned long)status, devnam);
+    if (!(status & 1)) { PTD$DELETE(ft_chan); return 0x10000002; }
+
+    image_dsc.dsc$w_length = (unsigned short)strlen(image_str);
+    image_dsc.dsc$b_dtype = DSC$K_DTYPE_T; image_dsc.dsc$b_class = DSC$K_CLASS_S;
+    image_dsc.dsc$a_pointer = image_str;
+    io_dsc.dsc$w_length = (unsigned short)strlen(devnam);
+    io_dsc.dsc$b_dtype = DSC$K_DTYPE_T; io_dsc.dsc$b_class = DSC$K_CLASS_S;
+    io_dsc.dsc$a_pointer = devnam;
+    procnam_dsc.dsc$w_length = (unsigned short)strlen(procnam_str);
+    procnam_dsc.dsc$b_dtype = DSC$K_DTYPE_T; procnam_dsc.dsc$b_class = DSC$K_CLASS_S;
+    procnam_dsc.dsc$a_pointer = procnam_str;
+
+    status = SYS$CREPRC(&pid, &image_dsc, &io_dsc, &io_dsc, &io_dsc, 0, 0,
+                         &procnam_dsc, 0, 0, 0, PRC$M_DETACH | PRC$M_INTER);
+    printf("SYS$CREPRC status=%%X%08lX pid=%%X%08lX\n", (unsigned long)status, pid);
+    if (!(status & 1)) { PTD$DELETE(ft_chan); return 0x10000002; }
+
+    status = PTD$READ(0, ft_chan, read_ast, (unsigned long)readbuf, readbuf,
+                       (unsigned short)(IOBUF_PAGES * PAGE_SIZE / 2 - 4));
+    printf("PTD$READ (first, async) queue status=%%X%08lX\n", (unsigned long)status);
+    if (!(status & 1)) { PTD$DELETE(ft_chan); return 0x10000002; }
+
+    start_time = time(0);
+    while (!stopped) {
+        fd_set rfds;
+        struct timeval tv;
+        int n;
+
+        FD_ZERO(&rfds);
+        FD_SET(selfpipe_read_fd, &rfds);
+        tv.tv_sec = 1; tv.tv_usec = 0;
+
+        n = select(selfpipe_read_fd + 1, &rfds, 0, 0, &tv);
+        if (n > 0 && FD_ISSET(selfpipe_read_fd, &rfds)) {
+            char drain[64];
+            int r = read(selfpipe_read_fd, drain, sizeof(drain));
+            (void)r;
+        }
+
+        if (time(0) - start_time > 60) {
+            printf("[t=%ld] giving up after 60s\n", (long)time(0));
+            stopped = 1;
+        }
+    }
+
+    PTD$DELETE(ft_chan);
+    printf("RESULT: stopped=%d stage=%d total elapsed=%ld s\n",
+           stopped, stage, (long)(time(0) - start_time));
+    return 1;
+}

@@ -1,4 +1,4 @@
-# Using the VMS Dropbear SSH port, as of 2026-12-03
+# Using the VMS Dropbear SSH port, as of 2026-12-04
 
 This is the practical "how do I actually run this" companion to `PORTING.md`
 (which documents *how* the port works and what was fixed to get here).
@@ -9,21 +9,32 @@ and exactly where the honest limits are.
 authenticate by public key against a real VMS account, and reach that
 account's genuine `LOGINOUT` session over a pty — see PORTING.md §§20-21.
 The listener now auto-starts reliably on boot (§27, via `SYLOGIN.COM`,
-not `SYSTARTUP_VMS.COM` — see below). **A complete login+logout hasn't
-been achieved yet**, though three real bugs in this port's own code
-have been found and fixed along the way (PORTING.md §35, §37): a CPU
-busy-loop that starved `LOGINOUT` of scheduling, a channel-killing bug
-on an expected spurious wakeup, and every pty write losing its first
-few bytes (now fixed with disposable padding bytes — the fast/bulk path
-echoes a fully clean, untruncated username and password every time).
-What remains is a separate, pre-existing bug where VMS immediately
-fails authentication right after a field is submitted, even with fully
-correct credentials — not yet root-caused (§37) — plus `LOGINOUT`'s own
-read sometimes taking a while to resolve under trickled input (§36).
-Reproducible on demand via the disposable `TESTSSH` account
-(`real_login_repro.py`) — stick to unattended/no-input connections for
-now. Non-pty command execution (`ssh host command`) isn't implemented
-either.
+not `SYSTARTUP_VMS.COM` — see below). **A complete login+logout still
+hasn't been achieved**, though real progress keeps landing: four real
+bugs in this port's own code have been found and fixed (PORTING.md §35,
+§37, §38): a CPU busy-loop that starved `LOGINOUT` of scheduling, a
+channel-killing bug on an expected spurious wakeup, every pty write
+losing its first few bytes (fixed with disposable padding bytes — the
+fast/bulk path echoes a fully clean, untruncated username and password
+every time), and `PTD$CREATE`'s terminal-characteristics argument being
+passed as `0,0` instead of a real characteristics block (§38 — this was
+forcing every pty into an invalid, uppercase-only terminal class).
+§38 also root-caused the "`Password:` instantly fails, no timeout" cycle
+seen in §37: confirmed via a standalone, dropbear-free probe that
+`LOGINOUT`'s password-field read doesn't wait for asynchronously
+delivered input — only data already sitting in the type-ahead buffer
+*before* the read is issued is seen; this isn't something a real SSH
+client's natural timing can route around, since it can't predict the
+password before the server shows the prompt. **What's still open**: a
+later-stage stall — after authenticating, running `LOGIN.COM`/
+`SYLOGIN.COM` cleanly, and starting `DCL` as its second image, `DCL`
+never prints its `$` prompt at all, for as long as it's given. A long
+list of candidates has been ruled out by direct, controlled test (not
+just suspected) — see PORTING.md §38 "Still open" for the full list.
+Reproducible on demand, no human typing needed, via
+`probes_pty/pty_probe6.c` or `real_login_repro.py` with `TESTSSH`'s
+password on the command line/in an env var. Non-pty command execution
+(`ssh host command`) isn't implemented either.
 
 ## 1. Build and install (on the VAX, via `vaxctl`)
 
@@ -155,9 +166,9 @@ and the `LOGINOUT` banner.
 ## 5. What doesn't work yet (honest limits)
 
 - **A complete login+logout has not been achieved yet**, though real
-  progress has been made on it. Three real, confirmed bugs in this
-  port's own code have been found and fixed (PORTING.md §34-35, §37) by
-  first ruling out VMS/`PTD$`/Open SIMH entirely - standalone probes
+  progress has been made on it. Four real, confirmed bugs in this
+  port's own code have been found and fixed (PORTING.md §34-35, §37-38)
+  by first ruling out VMS/`PTD$`/Open SIMH entirely - standalone probes
   driving the exact same `PTD$` calls with no dropbear code at all
   handle trickled single-character input perfectly - then finding the
   real causes in this port's own code: (1) a genuine CPU busy-loop that
@@ -166,24 +177,41 @@ and the `LOGINOUT` banner.
   spurious wakeup (`vms_pty_read()`'s own contract) was wrongly treated
   by generic, pre-VMS-port code as "the connection is dying," permanently
   cutting off all further echo/prompt delivery after the very first
-  keystroke; and (3) every `PTD$WRITE` into the pty genuinely losing its
+  keystroke; (3) every `PTD$WRITE` into the pty genuinely losing its
   first few bytes (confirmed directly via `PTD$READ`'s own reported byte
   count, not an indexing bug in this port) - fixed by prefixing every
   write with disposable padding bytes inside the same `PTD$WRITE` call,
-  so the real data survives intact. The fast/bulk path now echoes a
-  completely clean, untruncated username and password every time.
-  **What's still open**: a separate, pre-existing bug (present even in
-  the very first test of this port, long before any of these fixes)
-  where VMS immediately fails with `"User authorization failure"` and
-  re-prompts `Username:` right after a field is submitted - with zero
-  further input and no timeout involved - blocking a real login even
-  with fully correct, untruncated credentials. Also still open:
-  `LOGINOUT`'s own read sometimes takes a noticeable while to resolve
-  under trickled input (PORTING.md §36). Reproducible on demand (no
-  human typing needed) against the disposable `TESTSSH` account via
-  `dropbear/vms/test/real_login_repro.py`. Because this port serves one
-  connection at a time, a hung session also blocks the next connection
-  attempt until the listener is restarted.
+  so the real data survives intact; and (4) `PTD$CREATE` was always
+  called with its terminal-characteristics argument as `0, 0`, creating
+  every pty with an invalid (`class=type=width=page=0`) terminal class -
+  fixed by building a real characteristics block (PORTING.md §38). The
+  fast/bulk path now echoes a completely clean, untruncated username and
+  password every time, in normal case (not forced uppercase-only).
+  §38 also root-caused the "`Password:` instantly fails" cycle from §37:
+  confirmed, via a standalone dropbear-free probe, that `LOGINOUT`'s
+  password-field read doesn't wait for asynchronously-delivered input -
+  only data already sitting in the type-ahead buffer *before* the read
+  is issued is seen. Not a fix this port can ship as-is (a real client
+  can't predict the password before the prompt even appears), but it
+  conclusively explains the symptom.
+  **What's still open**: after authenticating and running
+  `LOGIN.COM`/`SYLOGIN.COM` cleanly, `DCL` starts (confirmed via
+  `ACCOUNTING/FULL` - two images executed) but never prints its `$`
+  prompt, for as long as it's given (tested up to 60s). A long list of
+  candidates has been directly ruled out, not just suspected: `SYLOGIN.COM`
+  disabled entirely, a missing `LOGIN.COM`, three different terminal-
+  characteristics variants (byte-verified correct), an explicit
+  `SYS$CREPRC` error channel, and `PTD$SET_EVENT_NOTIFICATION` registration
+  for all four of xterm's event types (with the *correct* `$PTDDEF` values,
+  found in `dropbear/vms/test/PTDDEF.H` - an earlier pass with guessed
+  values was retested and corrected). See PORTING.md §38 for the full
+  detail and what's not yet tried. Also still open: `LOGINOUT`'s own read
+  sometimes takes a noticeable while to resolve under trickled input
+  (PORTING.md §36). Reproducible on demand (no human typing needed)
+  against the disposable `TESTSSH` account via `probes_pty/pty_probe6.c`
+  or `dropbear/vms/test/real_login_repro.py`. Because this port serves
+  one connection at a time, a hung session also blocks the next
+  connection attempt until the listener is restarted.
 - **`ssh host command` / non-interactive exec** isn't implemented —
   only an interactive pty session.
 - **No window-size (`IO$_SETMODE`) support** — a resize during a
