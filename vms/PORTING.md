@@ -2100,3 +2100,68 @@ for no real information gain. Stopped here rather than guess.
   still open, just not the cause of this hang.
 - Everything else already listed in sections 17-28's "Still open" that this section
   doesn't touch.
+
+## 30. Phase 3: the real PTD$ calling conventions, and why event notification probably isn't the fix (2026-12-04)
+
+Found a readable mirror of the OpenVMS I/O User's Reference Manual (the official docs
+site, docs.vmssoftware.com, truncates before reaching chapter 6/appendix D for automated
+fetches) at `odl.sysworks.biz` - specifically
+`http://odl.sysworks.biz/disk$axpdocdec001/opsys/vmsos721/6136/6136pro_025.html` (chapter
+6, "Pseudoterminal Driver") and `.../vmsos73/vmsos73/6136/6136pro_040.html` (appendix D,
+the actual call signatures). Not reproduced verbatim here (manual copyright) - summarized,
+with the URLs as the source of record.
+
+**`PTD$SET_EVENT_NOTIFICATION chan, astadr [,astprm] [,acmode], type`** - confirms the
+shape section 12 only guessed at: `chan` (word, by value), `astadr` (by reference, or
+zero to cancel), `astprm`/`acmode` (longword, by value, optional), `type` one of the
+`PTD$C_*` constants (one call per event type - each is enabled/disabled independently).
+`PTD$C_ENABLE_READ`/`PTD$C_DISABLE_READ` are the master switch for the three read events
+and must be called with `astadr`/`astprm`/`acmode` all zero (`SS$_BADPARAM` otherwise).
+
+**This closes off the section 29 theory, though:** the manual is explicit that
+`PTD$C_START_READ`/`MIDDLE_READ`/`END_READ` are *pure notifications with no character
+data* - "tells the control program that the terminal driver is starting/finishing a read
+request," nothing about what was typed. They exist so a control program can time *when*
+to feed input relative to the slave's read (the manual's own example: "know when to start
+inputting a logged session script"), not to receive echoed characters. Wiring these up
+wouldn't give `vms_pty.c` the missing echo data - the 20-second stall isn't explained by
+missing event notification after all.
+
+**What the manual says *is* for receiving echo data: `PTD$WRITE`'s `echobuf`/
+`echobuf_len`, which `vms_pty_write()` has always passed as `(0, 0)`.** Per the manual's
+section 6.5.3 ("Using Write with Echo"): supplying an echo buffer makes the driver place
+immediately-echoed characters there as part of the *same* write's completion - described
+purely as an **efficiency** win ("the control application can significantly reduce the
+number of I/O requests required"), not as fixing a correctness/hang problem. Without one
+(our current code), the manual says echo still works, just by falling through to
+whatever `PTD$READ` is already pending - which `vms_pty.c` does keep continuously queued
+(`queue_read()` re-arms on every AST completion). Nothing in the documented mechanism
+describes a multi-second stall as a normal outcome of omitting `echobuf` - this section's
+confirmed, authoritative API shape doesn't explain the ~20s number by itself.
+
+**Where this leaves the ~20s stall:** still not root-caused. It isn't a documented PTD$
+timing value (checked both fetched pages for "timeout"/"interval"/numeric seconds -
+nothing). Candidates now worth checking, roughly in order of how cheap they are to try:
+`LOGINOUT`'s own terminal read is plausibly issued with some timed/prompt QIO behavior
+independent of the pty layer entirely (a VMS terminal class-driver read-timeout or
+type-ahead/escape-sequence timer, not yet identified by name or SYSGEN parameter);
+alternatively, Open SIMH's own emulation of VAX terminal/timer hardware underneath the
+genuine VMS `FTDRIVER` code could have a timing quirk that real hardware wouldn't
+(speculative - `FTDRIVER`/`PTD$` are real VMS kernel code, not something SIMH implements
+itself, so this would have to be an indirect effect of a device/clock interrupt timing
+difference, not a driver bug per se).
+
+### Still open
+
+- The ~20-second stall's real mechanism - not found in the I/O User's Reference Manual's
+  pseudoterminal chapter. Next places to look: the OpenVMS System Services Reference
+  Manual's terminal-read QIO timeout/prompt behavior, or SYSGEN parameters governing
+  terminal class-driver timers (not yet named).
+- Trying `PTD$WRITE` with a real `echobuf`/`echobuf_len` anyway - now that the exact
+  calling convention is confirmed, this is a safe, well-documented, if likely-unrelated-
+  to-the-hang, efficiency improvement worth doing on its own merits.
+- `PTD$SET_EVENT_NOTIFICATION` may still be worth wiring up for a *different* reason
+  (sequencing writes against the slave's actual read state, now that its signature is
+  confirmed) - just not expected to fix this specific symptom.
+- Everything else already listed in sections 17-29's "Still open" that this section
+  doesn't touch.
