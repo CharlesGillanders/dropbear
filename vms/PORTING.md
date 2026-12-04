@@ -2292,3 +2292,73 @@ undertakings rather than a concrete next step. Stopping the deep dig here.
   a look, though section 32's direct AST evidence makes a different explanation unlikely.
 - Everything else already listed in sections 17-31's "Still open" that this section
   doesn't touch.
+
+## 33. Phase 3: three more real-world PTD$ users found and compared - none special-case trickled input (2026-12-04)
+
+At the user's suggestion, looked for other published code using `PTD$CREATE`/`PTD$WRITE`
+beyond `SYS$EXAMPLES:LOGGER.C` (section 31), to see whether anyone's solved the section
+32 stall before. Found three:
+
+- **`xterm-emoji`'s `vms.c`** (a VMS port of XTerm's pty handling,
+  <https://raw.githubusercontent.com/ueokande/xterm-emoji/master/vms.c>) - the
+  *master*-emulator side of a pty (writing keystrokes in, reading program output back),
+  the same direction as `vms_pty.c`. Its `tt_write()` is explicitly chunk-based ("CAREFUL!
+  Whatever calls this must NOT pass more than VMS_TERM_BUFFER_SIZE bytes at a time," per
+  its own comment) - never called per character in this file; the caller controls chunk
+  size. It supplies `PTD$WRITE`'s echo buffer when one's available, same as our section
+  32 fix. It sets up `PTD$SET_EVENT_NOTIFICATION` only for `SEND_XON`/`SEND_XOFF`/
+  `SEND_BELL`/`CHAR_CHANGED` - never `START_READ`/`MIDDLE_READ`/`END_READ`, and nothing in
+  it addresses incremental-input timing.
+- **WASD's `raw_PTD.c`** (a telnet-over-pty demonstrator shipped with the WASD web
+  server, <https://wasd.vsm.com.au/SRC/websocket/RAW_PTD.C> - the `uprrp2.uprrp.edu` copy
+  this section first tried returns `403`) - explicitly "behaves as a telnet server" for
+  a real interactive client, i.e. exactly our use case including real human typing
+  one key at a time. Its `PtdWrite()`/`PtdWriteAst()` write whatever chunk the TCP socket
+  delivered in one `ptd$write()` call, with no special handling for single-character
+  chunks, and chain straight back to reading more from the client once each write
+  completes - structurally the same shape as this port's `writechannel_fallback()` ->
+  `vms_pty_write()` path. It does **not** use `START_READ`/`MIDDLE_READ`/`END_READ`
+  either - only `SEND_XON`/`SEND_XOFF`. One notable difference: `PtdOpen()` sends an
+  unsolicited `\r` via a bare `ptd$write(chan, 0, 0, buf, 1, 0, 0)` *before* its first
+  `ptd$read()`, commented "unsolicited input to get LOGINOUT to prompt for
+  username/password."
+- **`mkmik/vaxpunk`'s PR #167** - a *different, unrelated* VAX emulator (not Open SIMH)
+  implementing its own from-scratch pseudoterminal subsystem. Its own PR description
+  admits `PTD$SET_EVENT_NOTIFICATION` "succeeds and delivers nothing" and the echo
+  buffer "isn't used yet" - i.e. in that emulator, these are acknowledged incomplete
+  stubs. Not evidence about real VMS behavior (they're reimplementing it from scratch),
+  but confirms implementing this facility correctly is nontrivial.
+
+**Tried `raw_PTD.c`'s priming-write trick** (send an unsolicited `\r`, fire-and-forget,
+right after `SYS$CREPRC` succeeds, before the first `PTD$READ`) against `TESTSSH`'s slow
+repro. Result: a new, purely cosmetic side effect (the banner and `Username:` prompt
+print twice, since the lone `\r` gets consumed as an empty login attempt) and **no
+change to the actual hang** - still times out identically, no `Password:` prompt.
+Reverted; confirmed the revert rebuilds byte-identical to the pre-experiment source and
+the golden path is clean again.
+
+**What this comparison actually establishes:** none of these three real, independently-
+written, published VMS pty consumers do anything special to synchronize writes against
+the slave's read state, or to handle trickled/single-character input differently from a
+bulk write - which is exactly what `vms_pty.c` already does too (confirmed again by
+`xterm-emoji`'s and `raw_PTD.c`'s write paths matching our shape closely). `raw_PTD.c` in
+particular is *built* to serve real telnet clients typing one key at a time, with no
+documented caveat about this failing. That raises real doubt that section 32's hang is an
+inherent, universal VMS/`PTD$`/`FTDRIVER` limitation that any of this code would also hit
+on genuine VMS hardware - and correspondingly raises the likelihood that it's specific to
+*this* environment: either Open SIMH's own emulation of whatever interrupt/timing
+mechanism normally wakes a blocked terminal read for synthetic (non-hardware-keystroke)
+input, or something configuration-specific to this VAX install that none of these
+examples' target systems shared. Neither is resolvable by reading more application-level
+PTD$ consumer code - the next step down from here is SIMH-internals or VMS-kernel-
+internals territory, not library/example research.
+
+### Still open
+
+- Whether this is genuinely an Open SIMH-specific emulation gap (plausible, given no
+  real-world PTD$ consumer found needs to work around it) is still unconfirmed - would
+  need either access to real VMS hardware/a different, more timing-faithful emulator for
+  an A/B comparison, or deep instrumentation of Open SIMH's own terminal/clock interrupt
+  delivery code, neither of which is a short next step.
+- Everything else already listed in sections 17-32's "Still open" that this section
+  doesn't touch.
