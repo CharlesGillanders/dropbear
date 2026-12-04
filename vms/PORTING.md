@@ -2000,6 +2000,12 @@ section 27's original symptom too (no echo, no `LOGINOUT` process visible) - a r
 where the retry path gets stuck re-sending nothing useful looks externally identical to
 "hung with no response."
 
+**Correction (section 29 below): the "duplication" framing here was wrong.**
+Instrumenting the code directly showed this section's "duplicate tail"/"duplicate
+banner" read was a misdiagnosis - see section 29 for what's actually happening (a
+timing-dependent stall, not data corruption) and why. Keeping this section's account of
+*what was observed* for the record, but treat its *interpretation* as superseded.
+
 ### Still open
 
 - Root-causing the retry/duplication bug itself inside `vms_pty.c`'s write path - this
@@ -2010,4 +2016,87 @@ where the retry path gets stuck re-sending nothing useful looks externally ident
 - Confirming whether the missing window-size/`IO$_SETMODE` support (section 17/21) is a
   contributing factor or unrelated - not yet isolated from the retry bug above.
 - Everything else already listed in sections 17-27's "Still open" that this section
+  doesn't touch.
+
+## 29. Phase 3: the real-login hang isn't duplication - it's a fixed ~20s stall that only paced typing triggers (2026-12-04)
+
+Instrumented `vms_pty_read()`/`vms_pty_write()`/`vms_pty_read_ast()` with temporary
+`dropbear_log()` calls (byte counts and ring indices; `%.*s` turned out unsupported by
+this DEC C RTL's `vsnprintf` shim and printed literally - counts only, no payload text,
+still enough to settle this) and ran `DROPBEAR "-F" "-R"` directly in the foreground so
+its `stderr` lands in `vaxctl`'s own console capture instead of a file `TESTSSH`'s
+session would hold locked. Also fixed a real, independent bug found while reading this
+code closely: `ring_count` in `VmsPty` is mutated by **both** `vms_pty_read_ast()` (the
+producer, `++`) and `vms_pty_read()` (the consumer, `--`) with no protection - a VMS AST
+is delivered inline on the mainline's own stack and can land mid-instruction in the
+middle of either non-atomic update. Bracketed every mainline touch of
+`ring_head`/`ring_count`/`read_paused` in `vms_pty_read()` with `SYS$SETAST(0)`/`(1)`
+(the AST side needs no bracket - one process's ASTs are delivered serially, never
+nested, so it can't race against itself). This is a correct, worth-keeping hardening fix
+for a genuine latent race - **but it did not change the hang below at all**, confirming
+the race was never what caused it.
+
+**What section 28 actually saw, re-examined with the instrumentation:**
+
+- `child.send("TESTSSH\r")` as one write (the whole string at once, what every earlier
+  automated test did) **does not hang.** `strace -e trace=write` on the local `ssh`
+  client's own process shows its `write(5, ...)` calls (what it actually decrypted and
+  put on its controlling terminal) contain the banner, the `Username:` prompt, and then
+  - critically - only `"SSH\r\n\rPassword: ..."`, never `"TESTSSH"`. The `"TESTSSH"` that
+  appeared in every transcript this section and the last one captured came from the
+  *local* pty's own kernel-level echo (confirmed separately: a bare `pexpect.spawn("cat")`
+  echoes sent bytes right back with no cooperation from the child program at all) -
+  nothing to do with Dropbear or VMS. `pexpect`'s `setecho(False)`, called either before
+  or after the prompt match, made no difference, consistent with `ssh` itself resetting
+  terminal modes on its allocated pty regardless. The *real* remote contribution, per the
+  server's own `vms_pty_read()` log, was exactly 4 bytes (`copied=3` then `copied=1`) -
+  matching `"SSH"` + `"\r"`, i.e. VMS's own echo of the last 3 characters of the 7 it was
+  sent plus the terminator. **Section 28's "duplicated tail of input echo" was this local
+  echo artifact landing next to a genuine (but partial, 4-of-8-byte) remote echo - not a
+  retry bug re-sending bytes.**
+- `real_login_repro.py --slow` (one character every 0.3s, matching how an actual human
+  types) **hangs every single time**, deterministically, with no duplication of any
+  kind - `strace` shows `ssh` writing only the banner and `Username:` prompt, nothing
+  else, ever. The server's own log is unambiguous: eight separate `write() len=1`
+  calls (`T,E,S,T,S,S,H,\r`), each one individually successful, followed by **total
+  silence** - no `read_ast`, no `read()` call, nothing - for **exactly ~20 seconds**,
+  then a burst of two `read_ast` events (`datalen=30`, `datalen=24`, 54 bytes) that
+  never got drained before the client's own timeout killed the connection. This 20-second
+  figure was measured twice, independently, from the last `write()` call to the first
+  `read_ast`: 19s and 20s. Not approximate-and-coincidental - a fixed interval.
+
+**Working theory, not yet confirmed:** `vms/PORTING.md` section 12's sibling research
+already found (but never used) `SYS$STARLET_C.TLB(PTDDEF)`'s AST event-type constants -
+re-extracted this session (`LIBRARY/EXTRACT=PTDDEF/OUTPUT=PTDDEF.H
+SYS$LIBRARY:SYS$STARLET_C.TLB`, the module lives in the *text* library, not
+`STARLET.MLB`) and it defines `PTD$C_START_READ`, `PTD$C_MIDDLE_READ`, `PTD$C_END_READ`
+alongside the already-known `PTD$C_CHAR_CHANGED`/`PTD$C_SEND_XON`/etc., all meant for use
+with `PTD$SET_EVENT_NOTIFICATION` - a call this codebase has never made. Those three
+names describe exactly the shape of the gap observed: notifications about the *slave's*
+(`LOGINOUT`'s) read progressing through start/middle/end, which `vms_pty.c` currently has
+no visibility into at all. `vms_pty_write()` also always passes `PTD$WRITE`'s
+`echobuf`/`echobuf_len` as `(0, 0)` - plausibly meaning the driver expects the *master*
+(Dropbear) to supply echo data itself via event notifications rather than echoing
+automatically, and absent that, falls back to some internal batching/timeout behavior
+that a single large write happens to sidestep (crosses some threshold immediately) while
+trickled single-character writes don't (falling back to a ~20s default). This fits every
+observed data point, but is inferred from the constants' names and a documented-but-never-
+implemented facility, not confirmed against real argument semantics - `PTD$SET_EVENT_NOTIFICATION`'s
+calling sequence (argument count, order, types) isn't in anything available locally, and
+guessing at an undocumented system-service call against the live listener risks a crash
+for no real information gain. Stopped here rather than guess.
+
+### Still open
+
+- `PTD$SET_EVENT_NOTIFICATION`'s actual calling sequence - needs the OpenVMS I/O User's
+  Reference Manual (or equivalent), the same category of blocker that resolved
+  `LIB$GETJPI` (section 12) and was flagged as needed for `PTD$READ`/`PTD$WRITE` back in
+  section 12's own "still open" list and never revisited until now.
+- Whether supplying real data via `PTD$WRITE`'s `echobuf`/`echobuf_len` (currently always
+  `0, 0`) changes anything, independent of event notification - untested, cheap to try
+  next given `real_login_repro.py --slow` now gives a sub-minute, fully scripted repro.
+- Section 28's write-retry-busy-loop framing is withdrawn (see the correction note
+  above) - the actual busy-loop inefficiency noted since section 17/21 is still real and
+  still open, just not the cause of this hang.
+- Everything else already listed in sections 17-28's "Still open" that this section
   doesn't touch.

@@ -48,6 +48,7 @@ int PTD$WRITE(unsigned short chan, void *astadr, unsigned long astprm,
               void *wrtbuf, unsigned short wrtbuf_len, void *echobuf,
               unsigned short echobuf_len);
 int PTD$DELETE(unsigned short chan);
+int SYS$SETAST(unsigned long enbflg);
 int SYS$GETDVIW(unsigned long efn, unsigned short chan, void *devnam,
                 void *itmlst, void *iosb, void *astadr, unsigned long astprm,
                 void *nullarg);
@@ -76,7 +77,17 @@ struct VmsPty {
     char *read_stage;   /* PTD$READ target, inside the registered inadr range */
     char *write_stage;  /* PTD$WRITE source, also inside inadr */
 
-    /* Read side: AST-filled ring buffer, drained by vms_pty_read(). */
+    /* Read side: AST-filled ring buffer, drained by vms_pty_read(). ring_count
+     * is mutated by BOTH vms_pty_read_ast() (++) and vms_pty_read() (--) - a
+     * VMS AST is delivered inline on the mainline's own stack and can land
+     * mid-instruction in the middle of a non-atomic read-modify-write, so
+     * every mainline touch of ring_head/ring_count is bracketed with
+     * SYS$SETAST(0)/(1) below (the AST side needs no such bracket - ASTs for
+     * one process are delivered serially, never nested, so it can't race
+     * against itself). Found by inspection while investigating the section
+     * 27/28 real-login hang (PORTING.md section 29) - a genuine latent race
+     * regardless, though it turned out NOT to be that hang's actual cause
+     * (section 29 measured identical behavior before and after this fix). */
     unsigned char ring[RING_SIZE];
     unsigned ring_head, ring_tail, ring_count;
     int read_paused;   /* true if the ring was too full to re-queue PTD$READ;
@@ -320,14 +331,25 @@ int vms_pty_read(VmsPty *pty, void *buf, unsigned len)
 {
     char drain[64];
     unsigned copied;
+    int is_eof, need_requeue, more_left;
 
     /* Always drain whatever's waiting on the self-pipe - level-triggered
        select() will fire again immediately if more than this is left, so a
        partial drain here is harmless, just an extra loop iteration. */
     while (read(pty->pipe_rd, drain, sizeof(drain)) == sizeof(drain)) { }
 
+    /* Critical section: ring_head/ring_count (and read_paused) are also
+       touched by vms_pty_read_ast(), which can be delivered mid-instruction
+       in the middle of this function's own non-atomic updates to the same
+       fields (see the struct comment above). Disabling ASTs for the
+       calling access mode makes this function atomic with respect to that
+       AST - it can still fire, just not until SYS$SETAST(1) re-enables it. */
+    SYS$SETAST(0);
+
     if (pty->ring_count == 0) {
-        if (pty->eof) return 0;
+        is_eof = pty->eof;
+        SYS$SETAST(1);
+        if (is_eof) return 0;
         errno = EAGAIN;
         return -1;
     }
@@ -339,14 +361,26 @@ int vms_pty_read(VmsPty *pty, void *buf, unsigned len)
         pty->ring_count--;
     }
 
-    if (pty->read_paused && RING_SIZE - pty->ring_count >= STAGE_LEN) {
+    need_requeue = pty->read_paused && RING_SIZE - pty->ring_count >= STAGE_LEN;
+    if (need_requeue) {
+        pty->read_paused = 0;
+    }
+    more_left = pty->ring_count > 0;
+
+    SYS$SETAST(1);
+
+    /* queue_read() issues a system service call - fine to do with ASTs
+       back on, no need to hold the critical section open for it. */
+    if (need_requeue) {
         queue_read(pty);
     }
     /* If there's still buffered data this call didn't return (len was
        smaller than what was available), make sure the event loop comes
        back for it even though we've just drained the signal that would
-       otherwise have told it to. */
-    if (pty->ring_count > 0) {
+       otherwise have told it to. A new chunk arriving between the check
+       above and here would also have called signal_pipe() itself, so at
+       worst this is a harmless redundant wakeup, never a missed one. */
+    if (more_left) {
         signal_pipe(pty);
     }
 

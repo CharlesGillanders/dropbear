@@ -9,12 +9,13 @@ and exactly where the honest limits are.
 authenticate by public key against a real VMS account, and reach that
 account's genuine `LOGINOUT` session over a pty — see PORTING.md §§20-21.
 The listener now auto-starts reliably on boot (§27, via `SYLOGIN.COM`,
-not `SYSTARTUP_VMS.COM` — see below). **A real, typed login does not
-yet work**: it either echoes garbled/duplicated characters or hangs
-without a `Password:` prompt, root-caused to the pty write-retry path
-re-sending already-written bytes under certain timings (PORTING.md §28,
-reproducible on demand via the disposable `TESTSSH` account, not yet
-fixed) — stick to unattended/no-input connections for now. Non-pty
+not `SYSTARTUP_VMS.COM` — see below). **A humanly-paced, typed login
+does not yet work**: it hangs ~20 seconds after the last keystroke with
+no `Password:` prompt, likely because `vms_pty.c` never sets up pty
+event notification for input delivered a character at a time
+(PORTING.md §29, reproducible on demand via the disposable `TESTSSH`
+account, not yet fixed) — stick to unattended/no-input connections for
+now. Non-pty
 command execution (`ssh host command`) isn't implemented either.
 
 ## 1. Build and install (on the VAX, via `vaxctl`)
@@ -146,17 +147,22 @@ and the `LOGINOUT` banner.
 
 ## 5. What doesn't work yet (honest limits)
 
-- **A real login hangs or echoes garbage.** Reaching `Username:` works;
-  typing a real username/password either echoes duplicated trailing
-  characters, or (if typed more slowly) gets no `Password:` prompt at
-  all and the server re-sends its own welcome banner a second time
-  instead — root-caused to the already-known "pty writes retry in a
-  busy loop" issue actually re-sending already-written bytes under
-  certain timings, not just spinning inefficiently (PORTING.md §28).
-  Reproducible on demand (no human typing needed) against the
-  disposable `TESTSSH` account via
-  `dropbear/vms/test/real_login_repro.py`. Not yet fixed at the C level.
-  Because this port serves one connection at a time, a hung session also
+- **A real (humanly-paced) login hangs.** Reaching `Username:` works;
+  typing a real username/password character by character, with natural
+  gaps, reliably hangs with no `Password:` prompt ever appearing —
+  confirmed to be a fixed ~20-second stall after the last keystroke, not
+  data corruption (the "echoes duplicated characters" symptom in an
+  earlier version of this note was a test-harness artifact: local
+  terminal echo overlapping a partial remote echo, not a real bug).
+  Likely cause: `vms_pty.c` never calls `PTD$SET_EVENT_NOTIFICATION` or
+  supplies `PTD$WRITE`'s echo-buffer arguments, so the pty driver falls
+  back to some internal batching/timeout for input delivered in small
+  pieces — a single bulk write (what every automated/scripted connection
+  does) doesn't hit this at all (PORTING.md §29). Reproducible on demand
+  (no human typing needed) against the disposable `TESTSSH` account via
+  `dropbear/vms/test/real_login_repro.py --slow`. Not yet fixed —
+  confirming the mechanism needs VMS I/O documentation not available
+  locally. Because this port serves one connection at a time, a hung session also
   blocks the next connection attempt until the listener is restarted.
 - **`ssh host command` / non-interactive exec** isn't implemented —
   only an interactive pty session.
