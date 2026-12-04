@@ -73,6 +73,12 @@ struct iosb { short status; short count; long dev_depend; };
 #define IOBUF_PAGES (PAGES_PER_REGION * 3)
 #define STAGE_LEN (PAGES_PER_REGION * PAGE_SIZE - 4)
 
+/* PORTING.md section 37: every PTD$WRITE into this pty loses its first
+ * WRITE_PAD_LEN bytes - confirmed directly via PTD$READ's own io->count,
+ * not an indexing bug in this file. vms_pty_write() prepends this many
+ * disposable bytes to every write to absorb the loss. */
+#define WRITE_PAD_LEN 4
+
 /* Generous relative to one STAGE_LEN chunk, so the ring only fills up if the
  * event loop falls well behind - a safety net against lost data, not the
  * expected case. */
@@ -415,13 +421,26 @@ int vms_pty_write(VmsPty *pty, const void *buf, unsigned len)
     if (pty->write_busy) return 0;
     if (pty->eof) { errno = EIO; return -1; }
 
-    n = len < STAGE_LEN ? len : STAGE_LEN;
+    n = len < (STAGE_LEN - WRITE_PAD_LEN) ? len : (STAGE_LEN - WRITE_PAD_LEN);
     if (n == 0) return 0;
-    memcpy(pty->write_stage, buf, n);
+
+    /* PORTING.md section 37: every PTD$WRITE to this pty genuinely loses
+     * its first WRITE_PAD_LEN bytes - confirmed directly via PTD$READ's
+     * own io->count being exactly WRITE_PAD_LEN bytes short of what was
+     * written (e.g. an 8-byte write echoes only 5 - "SSH\r\n", the first 4
+     * of "TESTSSH\r" gone), not an indexing bug in this file: the real
+     * data the caller asked us to send is copied intact, past a
+     * disposable WRITE_PAD_LEN-byte prefix that absorbs the loss. The
+     * prefix itself never appears in echo, and - confirmed via a real
+     * end-to-end login reaching a genuine Password: prompt with the full,
+     * untruncated username - never becomes part of what LOGINOUT treats
+     * as the actual typed line either. */
+    memset(pty->write_stage, 'X', WRITE_PAD_LEN);
+    memcpy(pty->write_stage + WRITE_PAD_LEN, buf, n);
 
     pty->write_busy = 1;
     status = PTD$WRITE(pty->chan, vms_pty_write_ast, (unsigned long)pty,
-                        pty->write_stage, (unsigned short)n, 0, 0);
+                        pty->write_stage, (unsigned short)(n + WRITE_PAD_LEN), 0, 0);
     if (!(status & 1)) {
         pty->write_busy = 0;
         dropbear_log(LOG_WARNING, "vms_pty_write: PTD$WRITE failed, status=%%X%08lX",

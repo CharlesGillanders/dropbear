@@ -2509,3 +2509,66 @@ text delivered, not silence).
   in section 35 - still not fully root-caused.
 - Everything else already listed in sections 17-35's "Still open" that this section
   doesn't touch.
+
+## 37. Phase 3: did a real end-to-end login+logout - found and fixed a genuine echo/input truncation bug (2026-12-04)
+
+The user asked directly: had this port actually been tested with a *complete* login and
+logout, not just reaching `Password:`? No - every test so far either deliberately stopped
+there (the standing password rule) or used wrong credentials to force a failure.
+Running one for real (with the already-granted `TESTSSH` password exception) surfaced a
+fourth real, confirmed, now-fixed bug.
+
+**The bug:** every single `PTD$WRITE` into this pty loses its first few bytes - not
+duplicated, not corrupted, genuinely *gone*. Confirmed directly, not inferred: added
+temporary logging printing `PTD$READ`'s own `io->count` field. An 8-byte write of
+`"TESTSSH\r"` produced `io->count=5` - the driver itself reports only 5 bytes of echo
+(`"SSH\r\n"`), losing the first 4 characters of the original 7-character username. A
+15-byte write of a 10-character password showed the identical pattern, losing exactly 4
+bytes again. This is VMS's own report of what it actually processed, not an off-by-N bug
+in this file's ring-buffer indexing (already double-checked and ruled out) - and it's not
+cosmetic: the actual submitted line is also short those bytes, which is why every fast-
+path login attempt back to section 28 failed with `"User authorization failure"` even
+with completely correct credentials.
+
+**Ruled out as the explanation first:** a sacrificial 4-byte priming write (`"XXXX"`) sent
+*before* the real data, as its own separate `PTD$WRITE` call, got entirely swallowed (zero
+bytes echoed for it) and did nothing to protect the write that followed - ruling out "pay
+the cost once per session" and confirming the loss applies per write, to whatever's
+actually in that specific `PTD$WRITE` call's buffer.
+
+**What fixed it:** prefixing the sacrificial bytes *inside the same single `PTD$WRITE`
+call* as the real data, instead of as a separate call. Tested directly: sending
+`"XXXX" + "TESTSSH" + "\r"` as one 12-byte write produced `io->count=9` -
+`"TESTSSH\r\n"`, the *complete, correct* username, with the `"XXXX"` prefix itself never
+appearing anywhere (confirmed it doesn't leak into what's actually submitted either - the
+account's real username reached a genuine `Password:` prompt cleanly). Same result for
+the password field in the same connection. **Implemented permanently** in
+`vms_pty_write()`: every write is now prefixed with `WRITE_PAD_LEN` (4) disposable bytes
+inside the same `PTD$WRITE` call, transparently - no caller changes needed. Verified with
+the ordinary, unmodified `real_login_repro.py` (no manual padding): the fast/bulk path now
+echoes the full, untruncated username and password every time, confirmed via the same
+`io->count` instrumentation before removing it.
+
+**Still not a complete login+logout, though - a different, pre-existing bug blocks it.**
+With truncation fixed, a *new* symptom became visible (not caused by this fix - present
+and re-checked in section 28's very first test transcript too, just previously masked by
+the truncation and the already-fixed EAGAIN/busy-loop bugs): immediately after a field is
+submitted - cleanly, completely, with no truncation - VMS shows `Password:`, then
+*immediately*, with zero further input from the client, fails with `"User authorization
+failure"` and re-prompts `Username:`. This happens whether the field just completed was
+the username or the password, and happens within the same second as the write itself (no
+20-second wait, no timeout - this is not the section 35/36 stall). A real login therefore
+still cannot complete, for a different reason than before.
+
+### Still open
+
+- The immediate automatic `Password:`-then-failure-then-`Username:` cycle, independent of
+  the truncation bug just fixed - not yet root-caused. Candidates worth checking first:
+  whether the disposable padding bytes (harmless for echo and for the *current* field's
+  submitted content) are nonetheless being counted somewhere as a phantom extra line for
+  the *next* field; or a genuine `LOGINOUT`/`LGI_RETRY_LIM`-related dialog-state issue
+  independent of anything this port's own code controls.
+  `dropbear/vms/test/real_login_repro.py` would need extending to drive a real password
+  and check for this specific symptom, the same way it already checks for `Password:`.
+- Everything else already listed in sections 17-36's "Still open" that this section
+  doesn't touch.

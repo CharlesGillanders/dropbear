@@ -9,20 +9,21 @@ and exactly where the honest limits are.
 authenticate by public key against a real VMS account, and reach that
 account's genuine `LOGINOUT` session over a pty — see PORTING.md §§20-21.
 The listener now auto-starts reliably on boot (§27, via `SYLOGIN.COM`,
-not `SYSTARTUP_VMS.COM` — see below). **A humanly-paced, typed login is
-unreliable** — two real, root-caused bugs in this port's own code were
-found and fixed (PORTING.md §35): a genuine CPU busy-loop that starved
-`LOGINOUT` of scheduling, and a channel-killing bug where an expected,
-documented spurious wakeup was wrongly treated as the connection dying,
-permanently cutting off all further echo/prompt delivery after the very
-first keystroke. Both fixed. What remains is `LOGINOUT`'s own read still
-taking a while to resolve under trickled input even with the channel
-alive — not yet further root-caused, and (PORTING.md §36) the *fast*
-path turns out to share some of this same underlying timing sensitivity
-too, just with better odds. Reproducible on demand via the disposable
-`TESTSSH` account (`real_login_repro.py --slow`) — stick to unattended/
-no-input connections for now. Non-pty command execution
-(`ssh host command`) isn't implemented either.
+not `SYSTARTUP_VMS.COM` — see below). **A complete login+logout hasn't
+been achieved yet**, though three real bugs in this port's own code
+have been found and fixed along the way (PORTING.md §35, §37): a CPU
+busy-loop that starved `LOGINOUT` of scheduling, a channel-killing bug
+on an expected spurious wakeup, and every pty write losing its first
+few bytes (now fixed with disposable padding bytes — the fast/bulk path
+echoes a fully clean, untruncated username and password every time).
+What remains is a separate, pre-existing bug where VMS immediately
+fails authentication right after a field is submitted, even with fully
+correct credentials — not yet root-caused (§37) — plus `LOGINOUT`'s own
+read sometimes taking a while to resolve under trickled input (§36).
+Reproducible on demand via the disposable `TESTSSH` account
+(`real_login_repro.py`) — stick to unattended/no-input connections for
+now. Non-pty command execution (`ssh host command`) isn't implemented
+either.
 
 ## 1. Build and install (on the VAX, via `vaxctl`)
 
@@ -153,31 +154,36 @@ and the `LOGINOUT` banner.
 
 ## 5. What doesn't work yet (honest limits)
 
-- **A real (humanly-paced) login is unreliable.** Reaching `Username:`
-  works; typing a real username/password character by character, with
-  natural gaps, often fails to reach `Password:`. Two real, confirmed
-  bugs in this port's own code were found and fixed (PORTING.md §34-35)
-  by first ruling out VMS/`PTD$`/Open SIMH entirely - standalone probes
-  driving the exact same `PTD$` calls with no dropbear code at all handle
-  trickled single-character input perfectly - then finding the real
-  cause in `common-channel.c`'s event-loop integration: (1) a genuine CPU
-  busy-loop that starved the newly-spawned `LOGINOUT` process of the CPU
-  time it needed to run, and (2) a channel-killing bug where an expected,
-  documented spurious wakeup (`vms_pty_read()`'s own contract) was
-  wrongly treated by generic, pre-VMS-port code as "the connection is
-  dying," permanently cutting off all further echo/prompt delivery after
-  the very first keystroke. Both fixed - a slow login now gets real
-  server text through (`"Error reading command input" / "Timeout period
-  expired"`) instead of total silence. What's still open: `LOGINOUT`'s
-  own read still takes a noticeable while to resolve under trickled
-  input even with the channel alive, and (PORTING.md §36) even the
-  *fast*, bulk-write path turns out to share some of this same
-  underlying timing sensitivity, just with better odds - this was never
-  as reliable as it looked. Reproducible on demand (no human typing
-  needed) against the disposable `TESTSSH` account via
-  `dropbear/vms/test/real_login_repro.py --slow`. Because this port
-  serves one connection at a time, a hung session also blocks the next
-  connection attempt until the listener is restarted.
+- **A complete login+logout has not been achieved yet**, though real
+  progress has been made on it. Three real, confirmed bugs in this
+  port's own code have been found and fixed (PORTING.md §34-35, §37) by
+  first ruling out VMS/`PTD$`/Open SIMH entirely - standalone probes
+  driving the exact same `PTD$` calls with no dropbear code at all
+  handle trickled single-character input perfectly - then finding the
+  real causes in this port's own code: (1) a genuine CPU busy-loop that
+  starved the newly-spawned `LOGINOUT` process of the CPU time it needed
+  to run; (2) a channel-killing bug where an expected, documented
+  spurious wakeup (`vms_pty_read()`'s own contract) was wrongly treated
+  by generic, pre-VMS-port code as "the connection is dying," permanently
+  cutting off all further echo/prompt delivery after the very first
+  keystroke; and (3) every `PTD$WRITE` into the pty genuinely losing its
+  first few bytes (confirmed directly via `PTD$READ`'s own reported byte
+  count, not an indexing bug in this port) - fixed by prefixing every
+  write with disposable padding bytes inside the same `PTD$WRITE` call,
+  so the real data survives intact. The fast/bulk path now echoes a
+  completely clean, untruncated username and password every time.
+  **What's still open**: a separate, pre-existing bug (present even in
+  the very first test of this port, long before any of these fixes)
+  where VMS immediately fails with `"User authorization failure"` and
+  re-prompts `Username:` right after a field is submitted - with zero
+  further input and no timeout involved - blocking a real login even
+  with fully correct, untruncated credentials. Also still open:
+  `LOGINOUT`'s own read sometimes takes a noticeable while to resolve
+  under trickled input (PORTING.md §36). Reproducible on demand (no
+  human typing needed) against the disposable `TESTSSH` account via
+  `dropbear/vms/test/real_login_repro.py`. Because this port serves one
+  connection at a time, a hung session also blocks the next connection
+  attempt until the listener is restarted.
 - **`ssh host command` / non-interactive exec** isn't implemented —
   only an interactive pty session.
 - **No window-size (`IO$_SETMODE`) support** — a resize during a
