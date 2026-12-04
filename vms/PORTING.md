@@ -2157,11 +2157,58 @@ difference, not a driver bug per se).
   pseudoterminal chapter. Next places to look: the OpenVMS System Services Reference
   Manual's terminal-read QIO timeout/prompt behavior, or SYSGEN parameters governing
   terminal class-driver timers (not yet named).
-- Trying `PTD$WRITE` with a real `echobuf`/`echobuf_len` anyway - now that the exact
-  calling convention is confirmed, this is a safe, well-documented, if likely-unrelated-
-  to-the-hang, efficiency improvement worth doing on its own merits.
+- Trying `PTD$WRITE` with a real `echobuf`/`echobuf_len` anyway - **section 31 found
+  DEC's own reference example always does this for exactly this access pattern, not
+  just as an optimization; upgrading this bullet from "worth trying" to "primary
+  suspect."**
 - `PTD$SET_EVENT_NOTIFICATION` may still be worth wiring up for a *different* reason
   (sequencing writes against the slave's actual read state, now that its signature is
   confirmed) - just not expected to fix this specific symptom.
 - Everything else already listed in sections 17-29's "Still open" that this section
+  doesn't touch.
+
+## 31. Phase 3: DEC's own reference example always uses write-with-echo for character-at-a-time input (2026-12-04)
+
+Per the user's suggestion to check for other code to learn from before anything riskier
+(reverse-engineering DEC's TELNET server) - pulled `SYS$EXAMPLES:LOGGER.C` (the exact
+program section 30's manual chapter calls out: "a simple terminal session logging
+utility") and `SYS$EXAMPLES:FULL_DUPLEX_TERMINAL.MAR` to the host's scratch area for
+study (not committed here - this project's standing rule already excludes `LOGGER.C`
+from being published, consistent with not redistributing DEC's shipped example code).
+
+`LOGGER.C` bridges a real user's physical terminal through a pseudoterminal for session
+logging - architecturally different from Dropbear's job, but its `kbd_read_ast()`
+function solves the *exact same sub-problem* we have: feeding keystrokes into a pty one
+character at a time (`SYS$QIO(..., IO$_READVBLK, ..., &tty_r_buff->data[0], 1, ...)` -
+note the literal `1` byte length). On **every single character**, with no exception and
+no fast-path/slow-path branch, it calls `PTD$WRITE` with a real echo buffer
+(`CHAR_BUF_SIZE` = 492 bytes) and a completion AST (`ft_echo_ast`) that forwards whatever
+came back to the real terminal; the *next* keyboard read isn't queued until that
+completes. `vms_pty_write()` has never done this - it always passes `(0, 0)`, exactly
+the "application not using the write-with-echo capability" case the manual (section 30)
+describes almost as an afterthought ("should avoid using completion ASTs if possible").
+DEC's own code doesn't treat it as optional for this access pattern at all.
+
+One more independent confirmation, unprompted: `LOGGER.C`'s `free_io_buffer()` disables
+AST delivery for its own critical section with the exact same justification as section
+29's `SYS$SETAST` fix - "This is a big hammer approach but is the easiest way to do it."
+Good validation that fix was the right shape, from DEC's own reference code rather than
+just this project's own reasoning.
+
+**Not yet done:** actually changing `vms_pty_write()`/`vms_pty_write_ast()` to supply and
+drain an echo buffer. This touches the shared pty I/O path's buffer layout (currently
+`io_region_raw` is split in half between `read_stage` and `write_stage` - a third region
+is needed for the echo buffer) and requires `vms_pty_write_ast()` to merge echoed data
+into the ring buffer the same way `vms_pty_read_ast()` already does. A real, if moderate,
+change to code every connection runs through - flagged here rather than made
+speculatively, pending a decision on whether to implement it now.
+
+### Still open
+
+- Implement write-with-echo in `vms_pty_write()`/`vms_pty_write_ast()`, following
+  `LOGGER.C`'s pattern, and re-test with `real_login_repro.py --slow` against the
+  disposable `TESTSSH` account.
+- `FULL_DUPLEX_TERMINAL.MAR` (also pulled, not yet read closely) may have more to offer
+  on the read/write interleaving side specifically.
+- Everything else already listed in sections 17-30's "Still open" that this section
   doesn't touch.
