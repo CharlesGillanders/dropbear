@@ -2697,15 +2697,53 @@ way to patch it in afterward.
     flagged the first time. **Redid it with the correct values in `pty_probe6.c` and
     reran**: identical stall. So this is now a properly confirmed rule-out, not a
     guess-based one.
+  - **Confirmed directly, via `SDA` (`ANALYZE/SYSTEM`) attached to the live hung
+    process**: `DCL` genuinely has issued its own interactive terminal read, and it's
+    sitting there waiting, not spinning or stuck in any kernel busy-loop (not the
+    section 24-27 class of bug). `SHOW PROCESS/ID=<pid>/CHANNELS` showed channel `0040`
+    to the pty device marked `Busy`; `SHOW DEVICE <device>/FULL` showed exactly one
+    queued IRP on that device, a genuine pending I/O request (not an artifact of the
+    probe's own cleanup - this was captured *while the process was still alive*, by
+    `SPAWN/NOWAIT`-ing the probe to free the console for a concurrent `ANALYZE/SYSTEM`
+    session, rather than needing a second login).
+  - **Tried PTD$'s "read event notification" mechanism** (`PTD$C_START_READ`/
+    `MIDDLE_READ`/`END_READ`, enabled via `PTD$C_ENABLE_READ`) on the theory that a
+    terminal read's embedded prompt string is relayed through this separate mechanism,
+    not through ordinary `PTD$WRITE` data - which would explain why the `$` prompt's
+    bytes never arrive via this port's regular `PTD$READ` even though everything earlier
+    in the same session (banner, `LOGIN.COM` output) does. **Partially confirmed,
+    partially not**: the notifications genuinely fire, and line up exactly where
+    expected - `START_READ`/`MIDDLE_READ` fire for `Username:`, `Password:`, and then a
+    third time right where the `$` prompt should be (`END_READ` also fires correctly for
+    the first two, confirming the mechanism works) - but for that third, final read,
+    `MIDDLE_READ` fires (meaning VMS itself considers the prompt string "finished
+    sending") and then `END_READ` never fires (the read stays genuinely outstanding -
+    tested up to 150s, not just slow) and the prompt's actual text still never surfaces
+    through `PTD$READ`. So VMS's own internal bookkeeping believes it sent something,
+    but this port's master-side channel never receives it.
+  - **Ruled out flow control as the cause too**: registered printing AST handlers (not
+    no-ops) for `PTD$C_SEND_XON`/`SEND_XOFF`/`STOP_OUTPUT`/`RESUME_OUTPUT`/
+    `ABORT_OUTPUT` - none of them fire at any point, so this isn't a stuck XON/XOFF or
+    an aborted/stopped-output condition either.
+  - **Compared directly against DEC's own `SYS$EXAMPLES:LOGGER.C`** (already used as
+    reference in earlier sections) for how a known-working implementation handles its
+    *read* side specifically (as opposed to the *write*-side echo-buffer usage already
+    covered in sections 31/32): its real event registration is only `SEND_BELL`/
+    `SEND_XOFF`/`SEND_XON`/`CHAR_CHANGED` - it does **not** use `PTD$C_ENABLE_READ`/
+    `START_READ`/`MIDDLE_READ`/`END_READ` at all, and its own read loop is a plain
+    `PTD$READ`+re-queue-on-completion, structurally identical to this port's. That's
+    useful negative evidence: the read-event mechanism isn't what a normal, working pty
+    master actually needs for this, so it's very unlikely to be the fix here either,
+    even though it's real and does something observable.
   - Not yet tried: checking whether a real telnet/FTP session's own pty is set up via
     some additional mechanism beyond `PTD$CREATE`+`SYS$CREPRC` that this port doesn't
     replicate (xterm's `vms.c` also creates a mailbox via `sys$crembx`, though that one is
     documented as being for subprocess-death notification via `SYS$CREPRC`'s `mbxunt`
-    argument, not pty I/O itself, so it's a weak lead); confirming with a byte-level dump
-    whether `DCL`'s `$` prompt is actually written by the slave process at all before it
-    gets stuck (would need the kind of concurrent-session instrumentation used in this
-    section, extended to dump `PTD$` driver-internal counters if VMS exposes any via
-    `SHOW DEVICE/FULL` on the specific `_FTAnn:` device while the session is still alive).
+    argument, not pty I/O itself, so it's a weak lead); whether supplying `PTD$WRITE`'s
+    own `echobuf`/`echobuf_len` arguments (always `0, 0` in this port, per the
+    already-made decision in sections 31/32 to rely on whatever `PTD$READ` happens to be
+    pending instead) matters specifically for *this* symptom, even though that decision
+    was reasonable for the write-side echo case it was made for.
   - Reproducible, no human typing needed, via `pty_probe6.c` (now checked into
     `probes_pty/`) with `TESTSSH`'s password on `argv[1]`.
 - Bug A's proper fix (the *normal*, password-arrives-after-the-prompt case) is still

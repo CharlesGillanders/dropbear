@@ -58,31 +58,32 @@ int SYS$DASSGN(unsigned short chan);
 int PTD$SET_EVENT_NOTIFICATION(unsigned short chan, void *astadr,
                unsigned long astprm, unsigned long acmode, unsigned long type);
 
-/* PORTING.md section 38: $PTDDEF's numeric values for these aren't
- * published anywhere reachable (not in any header mirror, not given
- * numerically in the I/O User's Reference Manual's own Table D-2, only
- * symbol names in declaration order) - guessing the obvious sequential
- * assignment (1-based, in the manual's own listed order) since a wrong
- * guess just fails cleanly with SS$_BADPARAM, nothing worse. xterm's VMS
- * port (vms.c) registers all four of the first ones below before
- * spawning LOGINOUT; this port currently registers none of them, which
- * may be why DCL hangs indefinitely after login instead of ever printing
- * its "$" prompt. */
-/* PORTING.md section 38: the first guess here (1-based, in Table D-2's
- * listed order) was WRONG - found the real $PTDDEF values afterward in
- * dropbear/vms/test/PTDDEF.H (already in this project, 0-based, and
- * SEND_BELL/SEND_XOFF swapped relative to the manual's table order). The
- * wrong guess still returned SS$_NORMAL for all four calls (registering
- * for the wrong events entirely - e.g. the guessed "CHAR_CHANGED" (6) was
- * actually real PTD$C_ABORT_OUTPUT), so that earlier "no change" result
- * didn't actually rule out CHAR_CHANGED at all. Retesting with the real
- * values below. */
+/* PORTING.md section 38: real $PTDDEF values, from dropbear/vms/test/PTDDEF.H
+ * (0-based; an earlier 1-based guess from the I/O User's Reference
+ * Manual's Table D-2 - which gives no numbers, only symbol names - was
+ * wrong and silently registered for the wrong events). SDA, attached to
+ * the live hung process, found DCL genuinely has a terminal read queued
+ * against this same pty (SHOW PROCESS/CHANNELS showed channel 0040 to
+ * the pty "Busy", with a live IRP). A real terminal read's prompt string
+ * is commonly sent as part of issuing the read itself - and per this
+ * same manual, that's relayed via a *separate* "read event notification"
+ * mechanism (PTD$C_START_READ/MIDDLE_READ/END_READ), off by default,
+ * turned on via PTD$C_ENABLE_READ - not through ordinary PTD$WRITE data
+ * at all. If DCL's "$" prompt is being sent this way, our PTD$READ loop
+ * would never see it without enabling this - which would fully explain
+ * the stall. */
 #define PTD$C_SEND_XON      0
 #define PTD$C_SEND_BELL     1
 #define PTD$C_SEND_XOFF     2
 #define PTD$C_STOP_OUTPUT   3
 #define PTD$C_RESUME_OUTPUT 4
 #define PTD$C_CHAR_CHANGED  5
+#define PTD$C_ABORT_OUTPUT  6
+#define PTD$C_START_READ    7
+#define PTD$C_MIDDLE_READ   8
+#define PTD$C_END_READ      9
+#define PTD$C_ENABLE_READ   10
+#define PTD$C_DISABLE_READ  11
 int SYS$QIOW(unsigned long efn, unsigned short chan, unsigned long func,
              void *iosb, void *astadr, unsigned long astprm,
              void *p1, unsigned long p2, unsigned long p3, unsigned long p4,
@@ -133,6 +134,54 @@ static int stage = 0; /* 0=wait for Username:, 1=sent user, wait Password:,
 static void noop_event_ast(unsigned long astprm)
 {
     (void)astprm;
+}
+
+static void xon_ast(unsigned long astprm)
+{
+    (void)astprm;
+    printf("[t=%ld] *** PTD$C_SEND_XON fired (ready to accept input) ***\n", (long)time(0));
+}
+
+static void xoff_ast(unsigned long astprm)
+{
+    (void)astprm;
+    printf("[t=%ld] *** PTD$C_SEND_XOFF fired (wants to stop input) ***\n", (long)time(0));
+}
+
+static void stop_output_ast(unsigned long astprm)
+{
+    (void)astprm;
+    printf("[t=%ld] *** PTD$C_STOP_OUTPUT fired ***\n", (long)time(0));
+}
+
+static void resume_output_ast(unsigned long astprm)
+{
+    (void)astprm;
+    printf("[t=%ld] *** PTD$C_RESUME_OUTPUT fired ***\n", (long)time(0));
+}
+
+static void abort_output_ast(unsigned long astprm)
+{
+    (void)astprm;
+    printf("[t=%ld] *** PTD$C_ABORT_OUTPUT fired ***\n", (long)time(0));
+}
+
+static void start_read_ast(unsigned long astprm)
+{
+    (void)astprm;
+    printf("[t=%ld] *** PTD$C_START_READ fired ***\n", (long)time(0));
+}
+
+static void middle_read_ast(unsigned long astprm)
+{
+    (void)astprm;
+    printf("[t=%ld] *** PTD$C_MIDDLE_READ fired (prompt string sent) ***\n", (long)time(0));
+}
+
+static void end_read_ast(unsigned long astprm)
+{
+    (void)astprm;
+    printf("[t=%ld] *** PTD$C_END_READ fired ***\n", (long)time(0));
 }
 
 static void padded_write(const char *data, int len)
@@ -365,13 +414,30 @@ int main(int argc, char **argv)
     }
 
     {
-        int s1, s2, s3, s4;
-        s1 = PTD$SET_EVENT_NOTIFICATION(ft_chan, noop_event_ast, 0, 0, PTD$C_SEND_XON);
-        s2 = PTD$SET_EVENT_NOTIFICATION(ft_chan, noop_event_ast, 0, 0, PTD$C_SEND_XOFF);
+        int s1, s2, s3, s4, s9, s10, s11;
+        s1 = PTD$SET_EVENT_NOTIFICATION(ft_chan, xon_ast, 0, 0, PTD$C_SEND_XON);
+        s2 = PTD$SET_EVENT_NOTIFICATION(ft_chan, xoff_ast, 0, 0, PTD$C_SEND_XOFF);
         s3 = PTD$SET_EVENT_NOTIFICATION(ft_chan, noop_event_ast, 0, 0, PTD$C_SEND_BELL);
         s4 = PTD$SET_EVENT_NOTIFICATION(ft_chan, noop_event_ast, 0, 0, PTD$C_CHAR_CHANGED);
-        printf("SET_EVENT_NOTIFICATION XON=%%X%08X XOFF=%%X%08X BELL=%%X%08X CHAR_CHANGED=%%X%08X\n",
-               s1, s2, s3, s4);
+        s9 = PTD$SET_EVENT_NOTIFICATION(ft_chan, stop_output_ast, 0, 0, PTD$C_STOP_OUTPUT);
+        s10 = PTD$SET_EVENT_NOTIFICATION(ft_chan, resume_output_ast, 0, 0, PTD$C_RESUME_OUTPUT);
+        s11 = PTD$SET_EVENT_NOTIFICATION(ft_chan, abort_output_ast, 0, 0, PTD$C_ABORT_OUTPUT);
+        printf("SET_EVENT_NOTIFICATION XON=%%X%08X XOFF=%%X%08X BELL=%%X%08X CHAR_CHANGED=%%X%08X STOP=%%X%08X RESUME=%%X%08X ABORT=%%X%08X\n",
+               s1, s2, s3, s4, s9, s10, s11);
+    }
+
+    {
+        int s5, s6, s7, s8;
+        /* Per the manual: PTD$C_ENABLE_READ/DISABLE_READ must NOT be given
+           an astadr - it just turns the mechanism on/off. The actual
+           prompt-string delivery comes through START_READ/MIDDLE_READ/
+           END_READ once enabled. */
+        s5 = PTD$SET_EVENT_NOTIFICATION(ft_chan, start_read_ast, 0, 0, PTD$C_START_READ);
+        s6 = PTD$SET_EVENT_NOTIFICATION(ft_chan, middle_read_ast, 0, 0, PTD$C_MIDDLE_READ);
+        s7 = PTD$SET_EVENT_NOTIFICATION(ft_chan, end_read_ast, 0, 0, PTD$C_END_READ);
+        s8 = PTD$SET_EVENT_NOTIFICATION(ft_chan, 0, 0, 0, PTD$C_ENABLE_READ);
+        printf("READ EVENT NOTIFICATION START=%%X%08X MIDDLE=%%X%08X END=%%X%08X ENABLE=%%X%08X\n",
+               s5, s6, s7, s8);
     }
 
     memset(item_list, 0, sizeof(item_list));
