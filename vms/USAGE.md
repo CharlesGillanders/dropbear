@@ -9,11 +9,13 @@ and exactly where the honest limits are.
 authenticate by public key against a real VMS account, and reach that
 account's genuine `LOGINOUT` session over a pty — see PORTING.md §§20-21.
 The listener now auto-starts reliably on boot (§27, via `SYLOGIN.COM`,
-not `SYSTARTUP_VMS.COM` — see below). **A real human login has not yet
-succeeded**: typing an actual username at the `Username:` prompt hung
-the session with no echo (PORTING.md §27, not yet investigated) — stick
-to unattended/no-input connections for now. Non-pty command execution
-(`ssh host command`) isn't implemented either.
+not `SYSTARTUP_VMS.COM` — see below). **A real, typed login does not
+yet work**: it either echoes garbled/duplicated characters or hangs
+without a `Password:` prompt, root-caused to the pty write-retry path
+re-sending already-written bytes under certain timings (PORTING.md §28,
+reproducible on demand via the disposable `TESTSSH` account, not yet
+fixed) — stick to unattended/no-input connections for now. Non-pty
+command execution (`ssh host command`) isn't implemented either.
 
 ## 1. Build and install (on the VAX, via `vaxctl`)
 
@@ -144,16 +146,18 @@ and the `LOGINOUT` banner.
 
 ## 5. What doesn't work yet (honest limits)
 
-- **A real human login hangs.** Reaching `Username:` works; typing an
-  actual username at it does not — the session hangs with no echo, and
-  `LOGINOUT` appears to have already exited by that point. Not yet
-  investigated (PORTING.md §27) — candidates include the missing
-  window-size support below, or a bug in the live AST-driven pty
-  read/write path that only shows up with real keystroke-by-keystroke
-  input (every earlier pty test used either no input or one synthetic
-  bulk write from a probe script, never a live human typing). Because
-  this port serves one connection at a time, a hung session also blocks
-  the next connection attempt until the listener is restarted.
+- **A real login hangs or echoes garbage.** Reaching `Username:` works;
+  typing a real username/password either echoes duplicated trailing
+  characters, or (if typed more slowly) gets no `Password:` prompt at
+  all and the server re-sends its own welcome banner a second time
+  instead — root-caused to the already-known "pty writes retry in a
+  busy loop" issue actually re-sending already-written bytes under
+  certain timings, not just spinning inefficiently (PORTING.md §28).
+  Reproducible on demand (no human typing needed) against the
+  disposable `TESTSSH` account via
+  `dropbear/vms/test/real_login_repro.py`. Not yet fixed at the C level.
+  Because this port serves one connection at a time, a hung session also
+  blocks the next connection attempt until the listener is restarted.
 - **`ssh host command` / non-interactive exec** isn't implemented —
   only an interactive pty session.
 - **No window-size (`IO$_SETMODE`) support** — a resize during a

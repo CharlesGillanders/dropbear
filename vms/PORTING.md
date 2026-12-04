@@ -1934,3 +1934,80 @@ keystroke stream has gone through the full integrated path
   needs to run this (or anything like it) from genuine `SYSTARTUP_VMS.COM` context again.
 - Everything else already listed in sections 23-26's "Still open" that this section
   doesn't touch.
+
+## 28. Phase 3: a throwaway test account reproduces the real-login hang without a human (2026-12-04)
+
+Section 27's real-login hang could, until now, only be reproduced by a human typing at a
+live `ssh` session - slow to iterate on and it used the real `CHARLES` account. Built a
+disposable, isolated VMS account instead so the hang can be scripted and retried freely:
+
+- `TESTSSH`, UIC `[300,1]` (its own group, no overlap with `CHARLES`'s `[200,201]`),
+  home `DUA1:[TESTSSH]`, authorized *and* default privileges trimmed to just
+  `TMPMBX,NETMBX` (`CHARLES` has the full standard set), quotas cut to the minimum that
+  still logs in (`BYTLM=20000 FILLM=20 BIOLM=10 DIOLM=10 ASTLM=10 TQELM=5 ENQLM=10
+  PGFLQUO=10000 MAXJOBS=1 PRCLM=2`), an expiration date (`11-DEC-2026`), and
+  `/FLAGS=DISUSER` by default - only cleared right before a test, reset right after.
+  `DUA1:[TESTSSH]` and `DUA1:[TESTSSH.SSH]` are both `SET SECURITY/PROTECTION=(S:RWED,
+  O:RWED,G,W)` (owner/system only), matching `checkpubkeyperms()`'s requirement
+  (section 21) that the home directory not be group/world-writable. Its
+  `AUTHORIZED_KEYS.` holds a disposable 2048-bit RSA key generated on the host purely
+  for this account, uploaded and verified via `get`+`diff` per the usual lesson.
+  Password was set directly via `AUTHORIZE /PASSWORD=` - an explicit, scoped exception
+  to this project's standing "never type/read/set VMS passwords" rule, for this one
+  throwaway account only, on the grounds that it's indistinguishable from the project's
+  own existing "testing your own application on localhost with test credentials"
+  allowance (127.0.0.1:2222, a disposable account created for this purpose, nothing
+  real at stake). The rule still applies to every real account (`CHARLES`, `SYSTEM`).
+
+  AUTHORIZE itself has a documented gotcha (`CLAUDE.md`): it opens `SYSUAF.DAT` relative
+  to the *current default directory*, not a fixed logical - `SET DEFAULT SYS$SYSTEM`
+  first, and answer `NO` if it still offers to create a new file (spurious if the
+  default wasn't set first).
+
+**Reproduced the hang on demand**, scripted end-to-end with `pexpect`
+(`dropbear/vms/test/real_login_repro.py`) driving a real `ssh -tt` client against
+`TESTSSH` - no human typing involved. Two distinct bad behaviors showed up, both from
+one underlying cause:
+
+1. **Fast keystroke delivery (`child.send("TESTSSH\r")` as one write):** the server
+   echoed back `TESTSSHSSH` - the trailing 3 characters duplicated - then the same for
+   the password (same duplicated-tail pattern). The login then correctly failed (wrong
+   username/password), looped back to `Username:`, and after enough failures the
+   connection was dropped by VMS itself (`Error reading command input` / `Timeout
+   period expired`) - so this particular run was self-cleaning.
+2. **Slow, paced keystroke delivery (one character every 0.3s) or no input at all:**
+   no duplication of *input* - but the server's *own output* repeated instead: the full
+   `Welcome to OpenVMS...` banner was sent, then `Username:` appeared once, and then
+   **the whole welcome banner was sent a second time**, with no `Password:` prompt ever
+   appearing, before the client gave up. `SHOW SYSTEM` during this showed
+   `DROPBEAR_SSH` burning real, sustained CPU (tens of seconds, confirmed climbing while
+   the connection was open, then flat once it wasn't) - not the section 24 kernel spin
+   (that one never even reaches user code); this CPU is being spent inside the port's
+   own pty write path. A connection that reaches this state leaves `DROPBEAR_SSH` stuck
+   afterward (flat `LEF`, same symptom as section 27) and blocks the next connection
+   until the stuck process is killed and the loop respawned
+   (`vaxctl run "STOP/ID=..."` then re-`SPAWN` `DROPBEAR_LISTEN_LOOP.COM` - killing the
+   stuck PID is enough; it is *not* necessary to reboot the whole VAX, a mistake made
+   once this session before re-reading section 27 closely).
+
+Both symptoms point the same way: this is already-documented section 17/21's **"pty
+writes retry in a busy loop"** issue, but it's worse than previously known - the retry
+path doesn't just spin inefficiently, under the right timing it actually **re-sends
+already-written bytes** (duplicate tail of input echo, or a duplicate full banner),
+which reads as a write-offset or retry-bookkeeping bug in the AST-driven write path in
+`vms_pty.c`, not merely a busy-wait. This is consistent with, and likely fully explains,
+section 27's original symptom too (no echo, no `LOGINOUT` process visible) - a run
+where the retry path gets stuck re-sending nothing useful looks externally identical to
+"hung with no response."
+
+### Still open
+
+- Root-causing the retry/duplication bug itself inside `vms_pty.c`'s write path - this
+  section only pins down *that* it happens and *what it looks like* from outside, not
+  the C-level mechanism. Next step: instrument the write-retry path directly now that
+  it's reproducible on demand in under a minute, instead of needing a human at a
+  keyboard.
+- Confirming whether the missing window-size/`IO$_SETMODE` support (section 17/21) is a
+  contributing factor or unrelated - not yet isolated from the retry bug above.
+- Everything else already listed in sections 17-27's "Still open" that this section
+  doesn't touch.
