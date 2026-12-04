@@ -580,7 +580,25 @@ void setchannelfds(fd_set *readfds, fd_set *writefds, int allow_reads) {
 		}
 
 		/* Stuff from the wire */
-		if (channel->writefd >= 0 && cbuf_getused(channel->writebuf) > 0) {
+		if (channel->writefd >= 0 && cbuf_getused(channel->writebuf) > 0
+#ifdef __VMS
+				/* A VMS pty channel's writefd is a loopback-socket
+				 * self-pipe, always kernel-writable regardless of whether
+				 * vms_pty_write() can actually accept more (PTD$WRITE
+				 * in flight) - without this check, writechannel() got
+				 * called every single event-loop pass whenever
+				 * write_busy was true and data was still queued, a
+				 * genuine continuous CPU busy-loop (PORTING.md section
+				 * 35) that starved other VMS processes (notably a
+				 * newly-spawned LOGINOUT) of CPU on this single-core
+				 * VAX - one of two real bugs behind the real-login hang
+				 * investigated across sections 27-33 (see also
+				 * send_msg_channel_data()'s EAGAIN handling below, which
+				 * turned out to matter more), not anything in VMS/PTD$
+				 * itself. */
+				&& (!channel->vms_pty || vms_pty_write_ready(channel->vms_pty))
+#endif
+				) {
 				dropbear_fd_set(channel->writefd, writefds);
 		}
 
@@ -759,6 +777,29 @@ static void send_msg_channel_data(struct Channel *channel, int isextended) {
 	len = read(fd, buf_getwriteptr(ses.writepayload, maxlen), maxlen);
 
 	if (len <= 0) {
+#ifdef __VMS
+		/* A VMS pty channel's self-pipe is woken (made readable) by
+		 * vms_pty_write_ast() on *every* PTD$WRITE completion, not only
+		 * when new echo data actually landed in the ring - vms_pty_read()
+		 * documents this and returns -1/EAGAIN for exactly this case
+		 * (vms/vms_pty.h). For a real Unix fd, EAGAIN right after select()
+		 * said readable is a sign the fd is dying (the comment below, and
+		 * the close on it, predate this VMS port and assume that). Here
+		 * it's the *expected*, common case - every single individual
+		 * keystroke write wakes this exact path once, well before its own
+		 * echo (if any) is actually ready. Treating it as "closing" was
+		 * PORTING.md section 35's real root cause: the first trickled
+		 * keystroke permanently closed the channel's read side, so no
+		 * later echo or prompt text - including the real data that does
+		 * eventually arrive - could ever be delivered to the client again
+		 * for the rest of the connection. */
+		if (channel->vms_pty && errno == EAGAIN) {
+			buf_setpos(ses.writepayload, 0);
+			buf_setlen(ses.writepayload, 0);
+			TRACE(("leave send_msg_channel_data: vms_pty spurious EAGAIN, not closing"))
+			return;
+		}
+#endif
 		if (len == 0 || errno != EINTR) {
 			/* This will also get hit in the case of EAGAIN. The only
 			time we expect to receive EAGAIN is when we're flushing a FD,

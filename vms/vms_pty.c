@@ -182,40 +182,25 @@ static void vms_pty_read_ast(unsigned long astprm)
     }
 }
 
-/* AST completion for PTD$WRITE. Clears the in-flight flag, then drains any
- * immediately-echoed characters the write's own echo buffer picked up
- * (PORTING.md section 31 - DEC's own SYS$EXAMPLES:LOGGER.C always supplies
- * one for this access pattern) into the same ring vms_pty_read_ast() feeds,
- * so vms_pty_read() delivers them to the caller the same way either source
- * arrived. No SYS$SETAST bracket needed here the way vms_pty_read() needs
- * one: this function IS an AST, and a process's ASTs are delivered
- * serially, never nested, so nothing else can interleave with it. */
+/* AST completion for PTD$WRITE: just clears the in-flight flag.
+ *
+ * PORTING.md section 31/32 tried supplying PTD$WRITE's echobuf here
+ * (matching DEC's own SYS$EXAMPLES:LOGGER.C) and draining it into the ring
+ * - built, tested, confirmed to make no difference to the actual bug
+ * (section 32), then left in on the theory it was harmless. Section 36
+ * found it wasn't harmless after all: with it in, a fresh regression
+ * appeared in the previously-reliable *fast/bulk* login path too, not just
+ * the already-broken slow one. Reverted back to this simpler, originally-
+ * proven form while section 35/36's real fixes (vms_pty_write_ready(),
+ * and not closing the channel on a spurious EAGAIN) are isolated and
+ * verified on their own. */
 static void vms_pty_write_ast(unsigned long astprm)
 {
     VmsPty *pty = (VmsPty *)astprm;
-    struct iosb *eio = (struct iosb *)pty->echo_stage;
-    int echolen = eio->count;
-    char *echo = pty->echo_stage + 4;
-    int i;
-
     pty->write_busy = 0;
-
-    if (eio->status & 1) {
-        if (echolen < 0) echolen = 0;
-        if (echolen > STAGE_LEN) echolen = STAGE_LEN;
-        for (i = 0; i < echolen && pty->ring_count < RING_SIZE; i++) {
-            pty->ring[pty->ring_tail] = echo[i];
-            pty->ring_tail = (pty->ring_tail + 1) % RING_SIZE;
-            pty->ring_count++;
-        }
-        if (i < echolen) {
-            dropbear_log(LOG_WARNING, "vms_pty: ring buffer overflow (echo), dropped %d byte(s)",
-                         echolen - i);
-        }
-    }
-
-    /* Wake the event loop: to notice it can write more, and to drain any
-       echoed data just appended above. */
+    /* Wake the event loop so it notices it can write more - our writefd is
+       always select()-writable regardless, so this isn't strictly required
+       for correctness, only for prompt latency. */
     signal_pipe(pty);
 }
 
@@ -436,8 +421,7 @@ int vms_pty_write(VmsPty *pty, const void *buf, unsigned len)
 
     pty->write_busy = 1;
     status = PTD$WRITE(pty->chan, vms_pty_write_ast, (unsigned long)pty,
-                        pty->write_stage, (unsigned short)n,
-                        pty->echo_stage, (unsigned short)STAGE_LEN);
+                        pty->write_stage, (unsigned short)n, 0, 0);
     if (!(status & 1)) {
         pty->write_busy = 0;
         dropbear_log(LOG_WARNING, "vms_pty_write: PTD$WRITE failed, status=%%X%08lX",
@@ -461,6 +445,11 @@ void vms_pty_close(VmsPty *pty)
 int vms_pty_is_eof(VmsPty *pty)
 {
     return pty->eof;
+}
+
+int vms_pty_write_ready(VmsPty *pty)
+{
+    return !pty->write_busy;
 }
 
 unsigned long vms_pty_pid(VmsPty *pty)

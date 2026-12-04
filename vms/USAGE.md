@@ -9,18 +9,20 @@ and exactly where the honest limits are.
 authenticate by public key against a real VMS account, and reach that
 account's genuine `LOGINOUT` session over a pty — see PORTING.md §§20-21.
 The listener now auto-starts reliably on boot (§27, via `SYLOGIN.COM`,
-not `SYSTARTUP_VMS.COM` — see below). **A humanly-paced, typed login
-does not yet work**: it hangs for exactly `LGI_RETRY_TMO` (20s by
-default) after the last keystroke, then fails. Root cause (PORTING.md
-§32, confirmed by directly observing `LOGINOUT`'s own read-event ASTs):
-its single read for the username field never re-wakes to notice
-characters arriving via separate `PTD$WRITE` calls, only resolving via
-its own timeout — a VMS pseudoterminal driver timing gap, not something
-fixable from this port's own code without VMS kernel source. Reproducible
-on demand via the disposable `TESTSSH` account
-(`real_login_repro.py --slow`) — stick to unattended/no-input connections for
-now. Non-pty
-command execution (`ssh host command`) isn't implemented either.
+not `SYSTARTUP_VMS.COM` — see below). **A humanly-paced, typed login is
+unreliable** — two real, root-caused bugs in this port's own code were
+found and fixed (PORTING.md §35): a genuine CPU busy-loop that starved
+`LOGINOUT` of scheduling, and a channel-killing bug where an expected,
+documented spurious wakeup was wrongly treated as the connection dying,
+permanently cutting off all further echo/prompt delivery after the very
+first keystroke. Both fixed. What remains is `LOGINOUT`'s own read still
+taking a while to resolve under trickled input even with the channel
+alive — not yet further root-caused, and (PORTING.md §36) the *fast*
+path turns out to share some of this same underlying timing sensitivity
+too, just with better odds. Reproducible on demand via the disposable
+`TESTSSH` account (`real_login_repro.py --slow`) — stick to unattended/
+no-input connections for now. Non-pty command execution
+(`ssh host command`) isn't implemented either.
 
 ## 1. Build and install (on the VAX, via `vaxctl`)
 
@@ -151,30 +153,28 @@ and the `LOGINOUT` banner.
 
 ## 5. What doesn't work yet (honest limits)
 
-- **A real (humanly-paced) login hangs.** Reaching `Username:` works;
-  typing a real username/password character by character, with natural
-  gaps, reliably hangs with no `Password:` prompt ever appearing —
-  confirmed to be data arriving too late, not corruption (the "echoes
-  duplicated characters" symptom in an earlier version of this note was
-  a test-harness artifact: local terminal echo overlapping a partial
-  remote echo, not a real bug). Root cause, confirmed directly by
-  observing `LOGINOUT`'s own read-event ASTs (PORTING.md §32): its
-  single read for the username field never re-wakes to notice
-  characters delivered via separate `PTD$WRITE` calls - it only
-  resolves via its own `LGI_RETRY_TMO` timeout (20s by default,
-  confirmed on this VAX via `SYSGEN`), by which point the client has
-  given up. A single bulk write (what every automated/scripted
-  connection does) never hits this, since the line's terminator is
-  already present in the one write-completion the read naturally
-  examines. Tried the OpenVMS I/O User's Reference Manual's documented
-  `PTD$WRITE` write-with-echo mechanism (matching `SYS$EXAMPLES:
-  LOGGER.C`'s own pattern for character-at-a-time pty input) - genuinely
-  implemented, correct, kept - but it doesn't fix this: the driver
-  reports zero bytes echoed on every individual write regardless. This
-  looks like a VMS pseudoterminal driver timing gap (or its Open SIMH
-  emulation) below what's fixable from this port's own code without
-  VMS kernel source. Reproducible on demand (no human typing needed)
-  against the disposable `TESTSSH` account via
+- **A real (humanly-paced) login is unreliable.** Reaching `Username:`
+  works; typing a real username/password character by character, with
+  natural gaps, often fails to reach `Password:`. Two real, confirmed
+  bugs in this port's own code were found and fixed (PORTING.md §34-35)
+  by first ruling out VMS/`PTD$`/Open SIMH entirely - standalone probes
+  driving the exact same `PTD$` calls with no dropbear code at all handle
+  trickled single-character input perfectly - then finding the real
+  cause in `common-channel.c`'s event-loop integration: (1) a genuine CPU
+  busy-loop that starved the newly-spawned `LOGINOUT` process of the CPU
+  time it needed to run, and (2) a channel-killing bug where an expected,
+  documented spurious wakeup (`vms_pty_read()`'s own contract) was
+  wrongly treated by generic, pre-VMS-port code as "the connection is
+  dying," permanently cutting off all further echo/prompt delivery after
+  the very first keystroke. Both fixed - a slow login now gets real
+  server text through (`"Error reading command input" / "Timeout period
+  expired"`) instead of total silence. What's still open: `LOGINOUT`'s
+  own read still takes a noticeable while to resolve under trickled
+  input even with the channel alive, and (PORTING.md §36) even the
+  *fast*, bulk-write path turns out to share some of this same
+  underlying timing sensitivity, just with better odds - this was never
+  as reliable as it looked. Reproducible on demand (no human typing
+  needed) against the disposable `TESTSSH` account via
   `dropbear/vms/test/real_login_repro.py --slow`. Because this port
   serves one connection at a time, a hung session also blocks the next
   connection attempt until the listener is restarted.

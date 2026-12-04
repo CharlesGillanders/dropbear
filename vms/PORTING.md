@@ -2362,3 +2362,150 @@ internals territory, not library/example research.
   delivery code, neither of which is a short next step.
 - Everything else already listed in sections 17-32's "Still open" that this section
   doesn't touch.
+
+## 34. Phase 3: actually testing the SIMH hypothesis - standalone probes refute it, pointing back at our own code (2026-12-04)
+
+Section 33 left the "is this Open SIMH-specific?" question as something needing real
+hardware or deep SIMH instrumentation to settle - both open-ended. The user asked a
+better question first: could *just enough* of one of the other sources be built here, on
+this exact VAX, to test it directly instead of reasoning about it secondhand? Yes -
+`probes_pty/pty_probe3.c` (the original, proven, completely standalone probe this port's
+own `vms_pty.c` was generalized from - no ring buffer, no SSH channel, no dropbear event
+loop at all) was the ideal base, since it already drives `PTD$CREATE`/`SYS$CREPRC`/
+`PTD$READ`/`PTD$WRITE` directly and (ground rule preserved) never touches a password,
+stopping the instant `Password:` appears, using only the username field.
+
+**`pty_probe4.c`**: `pty_probe3.c` sent its whole username in one `PTD$WRITE` (bulk, the
+case that's always worked). This sends it one character at a time, each its own
+`PTD$WRITE` call, paced ~0.3s apart from `main()`'s own loop (real delays, impossible from
+inside an AST) - matching `real_login_repro.py --slow`'s pacing, independent of any of
+dropbear's own code. **Result: no stall at all.** Each character echoed back
+near-instantly, reaching `Password:` in 6 seconds flat - every time, repeatably.
+
+**`pty_probe5.c`**: narrows down *which* difference between that probe and
+`vms_pty_write()` might matter - adds a real completion AST and a real echo buffer to
+every `PTD$WRITE` call, exactly matching `vms_pty_write()`'s shape (section 31/32's
+addition). **Still no stall** - `echolen=1` for every character, `Password:` again in 6
+seconds. Also tested spawned detached (`SPAWN/NOWAIT/INPUT=NLA0:`, no controlling
+terminal, matching exactly how `DROPBEAR_SSH` itself runs) - **still no stall.**
+
+**This conclusively refutes the section 33 SIMH/VMS-driver-timing theory.** The exact
+`PTD$` calling pattern `vms_pty.c` uses, driven completely independently of any of
+dropbear's own surrounding code, handles trickled single-character input perfectly fine,
+every time, on this exact VAX under this exact Open SIMH build. Whatever the real cause
+is, it's specific to something `vms_pty.c`/`common-channel.c`'s own *integration* does
+differently from these minimal probes - not VMS, not `PTD$`, not Open SIMH. See section
+35 for what that integration bug actually is.
+
+### Still open
+
+- What, specifically, differs between the probes' usage and dropbear's own event-loop-
+  driven integration - identified and fixed in section 35.
+- Everything else already listed in sections 17-33's "Still open" that this section
+  doesn't touch.
+
+## 35. Phase 3: found and fixed it - a genuine busy-loop, and a channel-killing bug on a spurious but expected EAGAIN (2026-12-04)
+
+With the SIMH/VMS-driver theory refuted (section 34), the only place left to look was
+dropbear's own event-loop integration of `vms_pty.c`. Checked `SHOW SYSTEM` live during a
+`real_login_repro.py --slow` run against `TESTSSH` and found `DROPBEAR_SSH` in state
+**`COM`** (computable - actively wants CPU, not blocked on I/O) with CPU time climbing
+continuously and near-linearly with wall-clock time (7.27s after ~4s, 19.25s after ~9s) -
+the unmistakable busy-loop signature this project has seen before (section 20's original
+`*addrlen` bug, section 24's kernel spin). On this single-core VAX, a process stuck
+`COM` this aggressively starves everything else - including a newly-`SYS$CREPRC`'d
+`LOGINOUT` - of the CPU time it needs to run at all, which fully explains why `LOGINOUT`'s
+read never progresses in real time regardless of what VMS/`PTD$` itself does correctly.
+
+**Bug 1 (the busy-loop): `setchannelfds()`'s write-readiness check never accounted for
+`vms_pty_write()`'s own busy state.** `vms_pty.h` already documented this risk
+("the self-pipe fd used for writefd is always select()-writable" - sections 17/21) but it
+had been filed as an *efficiency* concern, not understood as the actual root cause until
+now. Fix: added `vms_pty_write_ready()` (`!pty->write_busy`) and gated the `writefd`
+`FD_SET` in `setchannelfds()` on it, matching how a real nonblocking Unix fd naturally
+behaves (not select()-writable again until a previous write actually drains).
+
+**Bug 2 (the real smoking gun): a spurious-but-expected `EAGAIN` from `vms_pty_read()`
+permanently killed the channel's read side.** `vms_pty_write_ast()` calls `signal_pipe()`
+on *every* `PTD$WRITE` completion, not only when echo happened to land in the ring -
+`vms_pty_read()` already documented returning `-1`/`EAGAIN` for exactly this case
+("shouldn't normally happen... but handled safely"). But `send_msg_channel_data()`'s
+generic (pre-VMS-port, Unix-shaped) logic treats *any* `EAGAIN` right after `select()`
+said readable as a sign the fd is dying, and calls `close_chan_fd(channel, fd, SHUT_RD)`.
+Added one log line at that exact call site and reproduced it immediately: `errno=11`
+(`EAGAIN`), `vms_pty=1`, firing on the very first trickled keystroke's write completion -
+before any real echo had a chance to exist yet. Once that fires, the channel's read side
+is gone forever for the rest of the connection: `channel->readfd` becomes `FD_CLOSED`, so
+`channelio()` never calls `send_msg_channel_data()` for this channel again - meaning
+**no echo or prompt text, including the real data that eventually does arrive, could
+ever reach the client again.** This is the actual, complete explanation for "hangs with
+no echo" all the way back to section 27 - not a VMS driver limit, not SIMH, a dropbear-
+side bug in code that predates this VMS port and never anticipated an fd whose spurious
+wakeups are a normal, documented, expected occurrence. Fix: for a `vms_pty` channel,
+`EAGAIN` just returns without closing - exactly as the channel's own `vms_pty_read()`
+contract already promised it should be treated.
+
+**Verified the fix**: `real_login_repro.py --slow` against `TESTSSH` now gets real
+server-generated text through - `"Error reading command input" / "Timeout period
+expired"` - instead of total silence. The channel genuinely stays alive and keeps
+delivering whatever VMS eventually produces, which it couldn't do at all before. The
+underlying ~20s-ish stall before `LOGINOUT`'s own read resolves is a separate, remaining
+question (see section 36) - but the channel no longer dies on the very first keystroke,
+which is a real, confirmed, root-cause-level fix in its own right.
+
+Also tried (and reverted) supplying `PTD$WRITE`'s echo buffer here too, matching sections
+31/32's `LOGGER.C`-pattern addition, in case it mattered now that the channel stays
+alive - it didn't change anything new, so removed again to keep this fix minimal and
+isolated (see section 36 for why it was removed rather than just left in, and section 32
+for its own history).
+
+### Still open
+
+- `LOGINOUT`'s own read still appears to take a while (tens of seconds) to resolve under
+  trickled input even with the channel staying alive - not yet root-caused further; see
+  section 36.
+- Everything else already listed in sections 17-34's "Still open" that this section
+  doesn't touch.
+
+## 36. Phase 3: isolating a fast-path anomaly - not a regression, pre-existing non-determinism (2026-12-04)
+
+While verifying section 35's fixes, the previously-reliable *fast/bulk* login path (the
+whole username sent in one write - every automated test's default) started also showing
+`"Error reading command input" / "Timeout period expired"` instead of promptly reaching
+`Password:`. Reproduced 3/3 - looked like a real regression from one of today's two
+fixes, or from section 32's still-present write-with-echo addition.
+
+Isolated methodically, one variable at a time, rebuilding and retesting the fast path
+after each change:
+1. Reverted section 32's write-with-echo addition entirely (back to `PTD$WRITE(..., 0,
+   0)`, simplest proven form) - fast path still showed the same symptom. Not the cause.
+2. Disabled section 35's `EAGAIN`-doesn't-close fix (restored the old close-on-`EAGAIN`
+   behavior) while keeping the busy-loop fix - fast path still failed, but differently
+   (silent timeout again, no error text - consistent with the channel dying early as
+   before). Still not conclusively the cause of the *new* symptom.
+3. Disabled **both** of today's fixes simultaneously - i.e. the exact code that existed
+   before this session touched any of it today. **The fast path still failed to reach
+   `Password:`**, with the same `"TESTSSHSSHS"` corrupted-echo artifact as ever.
+
+Conclusion: the fast path's "always reaches `Password:`" behavior from section 28 was
+never a reliable baseline - it was one lucky run of an inherently timing-sensitive
+system (consistent with everything sections 28-35 found: `LOGINOUT`'s read-wake timing
+here is genuinely racy). Today's fixes did not regress it; it was already fragile.
+Re-enabled both fixes (confirmed via `git diff` to exactly match pre-isolation-testing
+state) and kept section 32's write-with-echo reverted, since it was already established
+in section 32 itself to make no difference and this episode gave no reason to reintroduce
+it. Rebuilt, relinked, and re-verified: golden path (unattended pubkey connection) clean;
+`real_login_repro.py --slow` consistently shows the section 35 improvement (real error
+text delivered, not silence).
+
+### Still open
+
+- The fast path's own flakiness (sometimes reaching `Password:` quickly, sometimes not)
+  is itself now worth understanding on its own terms - likely the same underlying
+  `LOGINOUT`-read-timing sensitivity as the slow path, just with better odds given a
+  single bulk write's contents are more likely to already be echoed/ready by the time
+  anything checks.
+- `LOGINOUT`'s own read timing under trickled input, independent of the two bugs fixed
+  in section 35 - still not fully root-caused.
+- Everything else already listed in sections 17-35's "Still open" that this section
+  doesn't touch.

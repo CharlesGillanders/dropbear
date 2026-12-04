@@ -68,6 +68,20 @@ int vms_pty_read(VmsPty *pty, void *buf, unsigned len);
  * select()-writable. Returns -1 on a real error. */
 int vms_pty_write(VmsPty *pty, const void *buf, unsigned len);
 
+/* True if vms_pty_write() would actually accept data right now (no
+ * PTD$WRITE currently in flight). PORTING.md section 35: without this,
+ * common-channel.c's setchannelfds() has no way to know a write would just
+ * return 0 again, so it kept marking the self-pipe writefd select()-able
+ * purely because it's a loopback socket (always kernel-writable) with
+ * queued data - producing a genuine, continuous CPU busy-loop for the
+ * entire time a slow/trickled sender keeps write_busy true, which on this
+ * single-core VAX starved the newly-spawned LOGINOUT process of the CPU
+ * time it needed to notice new input in real time. One of two real,
+ * confirmed bugs behind the sections 27-33 real-login hang - see also
+ * send_msg_channel_data()'s EAGAIN handling in common-channel.c, which
+ * turned out to matter more. Not anything in VMS/PTD$ itself. */
+int vms_pty_write_ready(VmsPty *pty);
+
 /* Tears down the pty (PTD$DELETE - also cleanly terminates the spawned
  * LOGINOUT, confirmed in sections 14-16) and closes the self-pipe sockets.
  * Safe to call once eof/error has already been observed. */
