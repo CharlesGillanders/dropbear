@@ -10,11 +10,15 @@ authenticate by public key against a real VMS account, and reach that
 account's genuine `LOGINOUT` session over a pty — see PORTING.md §§20-21.
 The listener now auto-starts reliably on boot (§27, via `SYLOGIN.COM`,
 not `SYSTARTUP_VMS.COM` — see below). **A humanly-paced, typed login
-does not yet work**: it hangs ~20 seconds after the last keystroke with
-no `Password:` prompt, likely because `vms_pty.c` never sets up pty
-event notification for input delivered a character at a time
-(PORTING.md §29, reproducible on demand via the disposable `TESTSSH`
-account, not yet fixed) — stick to unattended/no-input connections for
+does not yet work**: it hangs for exactly `LGI_RETRY_TMO` (20s by
+default) after the last keystroke, then fails. Root cause (PORTING.md
+§32, confirmed by directly observing `LOGINOUT`'s own read-event ASTs):
+its single read for the username field never re-wakes to notice
+characters arriving via separate `PTD$WRITE` calls, only resolving via
+its own timeout — a VMS pseudoterminal driver timing gap, not something
+fixable from this port's own code without VMS kernel source. Reproducible
+on demand via the disposable `TESTSSH` account
+(`real_login_repro.py --slow`) — stick to unattended/no-input connections for
 now. Non-pty
 command execution (`ssh host command`) isn't implemented either.
 
@@ -150,20 +154,30 @@ and the `LOGINOUT` banner.
 - **A real (humanly-paced) login hangs.** Reaching `Username:` works;
   typing a real username/password character by character, with natural
   gaps, reliably hangs with no `Password:` prompt ever appearing —
-  confirmed to be a fixed ~20-second stall after the last keystroke, not
-  data corruption (the "echoes duplicated characters" symptom in an
-  earlier version of this note was a test-harness artifact: local
-  terminal echo overlapping a partial remote echo, not a real bug).
-  Likely cause: `vms_pty.c` never calls `PTD$SET_EVENT_NOTIFICATION` or
-  supplies `PTD$WRITE`'s echo-buffer arguments, so the pty driver falls
-  back to some internal batching/timeout for input delivered in small
-  pieces — a single bulk write (what every automated/scripted connection
-  does) doesn't hit this at all (PORTING.md §29). Reproducible on demand
-  (no human typing needed) against the disposable `TESTSSH` account via
-  `dropbear/vms/test/real_login_repro.py --slow`. Not yet fixed —
-  confirming the mechanism needs VMS I/O documentation not available
-  locally. Because this port serves one connection at a time, a hung session also
-  blocks the next connection attempt until the listener is restarted.
+  confirmed to be data arriving too late, not corruption (the "echoes
+  duplicated characters" symptom in an earlier version of this note was
+  a test-harness artifact: local terminal echo overlapping a partial
+  remote echo, not a real bug). Root cause, confirmed directly by
+  observing `LOGINOUT`'s own read-event ASTs (PORTING.md §32): its
+  single read for the username field never re-wakes to notice
+  characters delivered via separate `PTD$WRITE` calls - it only
+  resolves via its own `LGI_RETRY_TMO` timeout (20s by default,
+  confirmed on this VAX via `SYSGEN`), by which point the client has
+  given up. A single bulk write (what every automated/scripted
+  connection does) never hits this, since the line's terminator is
+  already present in the one write-completion the read naturally
+  examines. Tried the OpenVMS I/O User's Reference Manual's documented
+  `PTD$WRITE` write-with-echo mechanism (matching `SYS$EXAMPLES:
+  LOGGER.C`'s own pattern for character-at-a-time pty input) - genuinely
+  implemented, correct, kept - but it doesn't fix this: the driver
+  reports zero bytes echoed on every individual write regardless. This
+  looks like a VMS pseudoterminal driver timing gap (or its Open SIMH
+  emulation) below what's fixable from this port's own code without
+  VMS kernel source. Reproducible on demand (no human typing needed)
+  against the disposable `TESTSSH` account via
+  `dropbear/vms/test/real_login_repro.py --slow`. Because this port
+  serves one connection at a time, a hung session also blocks the next
+  connection attempt until the listener is restarted.
 - **`ssh host command` / non-interactive exec** isn't implemented —
   only an interactive pty session.
 - **No window-size (`IO$_SETMODE`) support** — a resize during a

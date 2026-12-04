@@ -60,11 +60,18 @@ struct getdvi_item { unsigned short buflen, itmcod; void *bufaddr; unsigned shor
 struct iosb { short status; short count; long dev_depend; };
 
 #define PAGE_SIZE 512
-#define IOBUF_PAGES 4
-/* Half of the aligned region is the PTD$READ staging buffer (one chunk at a
- * time, copied into the ring below), half is the PTD$WRITE buffer for
- * whichever write is currently in flight - same split as pty_probe2/3.c. */
-#define STAGE_LEN (IOBUF_PAGES * PAGE_SIZE / 2 - 4)
+/* The aligned region is split into three equal-sized staging buffers: the
+ * PTD$READ target, the PTD$WRITE source, and (PORTING.md section 31) a
+ * PTD$WRITE echo buffer - DEC's own SYS$EXAMPLES:LOGGER.C always supplies
+ * one for this exact access pattern (feeding a pty a few bytes at a time),
+ * not as an optimization but because without it, per the OpenVMS I/O User's
+ * Reference Manual (section 30), immediately-echoed characters fall back to
+ * whatever PTD$READ happens to be pending instead of riding the write's own
+ * completion - same split shape as pty_probe2/3.c's original read/write
+ * halves, just three now instead of two. */
+#define PAGES_PER_REGION 2
+#define IOBUF_PAGES (PAGES_PER_REGION * 3)
+#define STAGE_LEN (PAGES_PER_REGION * PAGE_SIZE - 4)
 
 /* Generous relative to one STAGE_LEN chunk, so the ring only fills up if the
  * event loop falls well behind - a safety net against lost data, not the
@@ -76,6 +83,7 @@ struct VmsPty {
     char io_region_raw[(IOBUF_PAGES + 1) * PAGE_SIZE];
     char *read_stage;   /* PTD$READ target, inside the registered inadr range */
     char *write_stage;  /* PTD$WRITE source, also inside inadr */
+    char *echo_stage;   /* PTD$WRITE echo-buffer target, also inside inadr */
 
     /* Read side: AST-filled ring buffer, drained by vms_pty_read(). ring_count
      * is mutated by BOTH vms_pty_read_ast() (++) and vms_pty_read() (--) - a
@@ -174,14 +182,40 @@ static void vms_pty_read_ast(unsigned long astprm)
     }
 }
 
-/* AST completion for PTD$WRITE: just clears the in-flight flag. */
+/* AST completion for PTD$WRITE. Clears the in-flight flag, then drains any
+ * immediately-echoed characters the write's own echo buffer picked up
+ * (PORTING.md section 31 - DEC's own SYS$EXAMPLES:LOGGER.C always supplies
+ * one for this access pattern) into the same ring vms_pty_read_ast() feeds,
+ * so vms_pty_read() delivers them to the caller the same way either source
+ * arrived. No SYS$SETAST bracket needed here the way vms_pty_read() needs
+ * one: this function IS an AST, and a process's ASTs are delivered
+ * serially, never nested, so nothing else can interleave with it. */
 static void vms_pty_write_ast(unsigned long astprm)
 {
     VmsPty *pty = (VmsPty *)astprm;
+    struct iosb *eio = (struct iosb *)pty->echo_stage;
+    int echolen = eio->count;
+    char *echo = pty->echo_stage + 4;
+    int i;
+
     pty->write_busy = 0;
-    /* Wake the event loop so it notices it can write more - our writefd is
-       always select()-writable regardless, so this isn't strictly required
-       for correctness, only for prompt latency. */
+
+    if (eio->status & 1) {
+        if (echolen < 0) echolen = 0;
+        if (echolen > STAGE_LEN) echolen = STAGE_LEN;
+        for (i = 0; i < echolen && pty->ring_count < RING_SIZE; i++) {
+            pty->ring[pty->ring_tail] = echo[i];
+            pty->ring_tail = (pty->ring_tail + 1) % RING_SIZE;
+            pty->ring_count++;
+        }
+        if (i < echolen) {
+            dropbear_log(LOG_WARNING, "vms_pty: ring buffer overflow (echo), dropped %d byte(s)",
+                         echolen - i);
+        }
+    }
+
+    /* Wake the event loop: to notice it can write more, and to drain any
+       echoed data just appended above. */
     signal_pipe(pty);
 }
 
@@ -234,7 +268,8 @@ VmsPty *vms_pty_create(char *devname, unsigned devname_len)
     base = (unsigned long)pty->io_region_raw;
     aligned_start = (base + PAGE_SIZE - 1) & ~((unsigned long)PAGE_SIZE - 1);
     pty->read_stage = (char *)aligned_start;
-    pty->write_stage = pty->read_stage + IOBUF_PAGES * PAGE_SIZE / 2;
+    pty->write_stage = pty->read_stage + PAGES_PER_REGION * PAGE_SIZE;
+    pty->echo_stage = pty->write_stage + PAGES_PER_REGION * PAGE_SIZE;
     inadr[0] = aligned_start;
     inadr[1] = aligned_start + IOBUF_PAGES * PAGE_SIZE - 1;
 
@@ -401,7 +436,8 @@ int vms_pty_write(VmsPty *pty, const void *buf, unsigned len)
 
     pty->write_busy = 1;
     status = PTD$WRITE(pty->chan, vms_pty_write_ast, (unsigned long)pty,
-                        pty->write_stage, (unsigned short)n, 0, 0);
+                        pty->write_stage, (unsigned short)n,
+                        pty->echo_stage, (unsigned short)STAGE_LEN);
     if (!(status & 1)) {
         pty->write_busy = 0;
         dropbear_log(LOG_WARNING, "vms_pty_write: PTD$WRITE failed, status=%%X%08lX",

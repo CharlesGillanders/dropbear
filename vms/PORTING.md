@@ -2203,12 +2203,92 @@ into the ring buffer the same way `vms_pty_read_ast()` already does. A real, if 
 change to code every connection runs through - flagged here rather than made
 speculatively, pending a decision on whether to implement it now.
 
-### Still open
+### Still open (superseded by section 32 below - write-with-echo didn't fix it)
 
-- Implement write-with-echo in `vms_pty_write()`/`vms_pty_write_ast()`, following
-  `LOGGER.C`'s pattern, and re-test with `real_login_repro.py --slow` against the
-  disposable `TESTSSH` account.
 - `FULL_DUPLEX_TERMINAL.MAR` (also pulled, not yet read closely) may have more to offer
   on the read/write interleaving side specifically.
 - Everything else already listed in sections 17-30's "Still open" that this section
+  doesn't touch.
+
+## 32. Phase 3: write-with-echo implemented and tested - didn't fix it; found the real mechanism and a name for it (2026-12-04)
+
+**Implemented** `LOGGER.C`'s pattern in `vms_pty_write()`/`vms_pty_write_ast()`: a third
+staging buffer (`echo_stage`, same size as `read_stage`/`write_stage` - `io_region_raw`
+now splits three ways instead of two), `PTD$WRITE` now always supplies it as `echobuf`/
+`echobuf_len`, and `vms_pty_write_ast()` drains anything it catches into the same ring
+`vms_pty_read_ast()` feeds. Compiled clean, linked clean, golden path (unattended pubkey
+connection) still works.
+
+**Re-tested `real_login_repro.py --slow` against it - still hangs, identically.**
+Temporarily re-instrumented (`dropbear_log()` on byte counts only, reverted after) to see
+exactly what the echo buffer was doing: every one of the 8 individual-character writes
+completed with `eio_status=SS$_NORMAL echolen=0` - the driver explicitly reporting "no
+echo yet," every time, for the whole ~3 seconds of typing. The real data still arrived
+only via the same ~20-second-later, two-chunk burst from section 28/29, completely
+unaffected by whether `echobuf` was supplied. The manual's own framing turns out to be
+accurate after all for this access pattern: write-with-echo is for catching echo that *is*
+immediately available, not for making the driver generate echo sooner than it otherwise
+would. Keeping the fix anyway - it's correct, DEC-pattern-validated behavior with no
+downside, just not the explanation.
+
+**Found the actual number's name:** `SYSGEN SHOW TTY_* ` / `SHOW /ALL` on this VAX lists
+`LGI_RETRY_TMO` at its default of exactly `20` seconds - the only "20" among every
+terminal- and login-related SYSGEN parameter. Per the VSI OpenVMS Guide to System
+Security, it governs the window `LOGINOUT` allows for a login attempt to complete before
+treating it as failed. The match to our measured ~19-20s gap, independently, across every
+test run this session (sections 28, 29, and this one), is exact enough to be confident
+this is the real mechanism rather than coincidence.
+
+**Confirmed directly, not just inferred:** wired up `PTD$SET_EVENT_NOTIFICATION` for
+`PTD$C_START_READ`/`MIDDLE_READ`/`END_READ` purely as logging (no behavior change -
+reverted after this test, section 31's "still open" theory about needing them for data
+is already closed off by section 30). The result is unambiguous:
+
+```
+Pubkey auth succeeded
+START_READ fired                    <- LOGINOUT's one read for Username: begins
+MIDDLE_READ fired                   <- prompt finished writing
+(eight individual PTD$WRITE calls over ~3s, each completing normally - "TESTSSH\r")
+(twenty-second silence - no further read/write-ast activity of any kind)
+END_READ fired                      <- exactly 20.0s after the last PTD$WRITE
+(the 30+24 byte burst - Password:/failure/re-prompt text - arrives, too late)
+```
+
+**One single read**, started once for the whole username field, sat blocked through all
+eight of our successful writes (each one individually accepted into the type-ahead
+buffer with a normal completion status) and never woke to notice the `\r` terminator
+that arrived in the last one - it only resolved via its own `LGI_RETRY_TMO` timeout.
+Bulk input (one write containing the whole line) never hits this because the terminator
+is already present in the same write-completion event that's naturally examined when the
+read first becomes satisfiable; trickled input apparently needs something to actively
+re-wake that specific pending read on each new character, and nothing in this port (or,
+plausibly, in the genuine real-hardware case, since real keystrokes arrive as actual
+interrupts rather than batched async completions) currently provides that.
+
+**Conclusion for this investigation:** this is a real, now precisely-characterized
+timing gap in how a VMS pseudoterminal's pending terminal read gets re-examined for
+trickled, separately-completed `PTD$WRITE` input - distinct from (and more specific than)
+anything the OpenVMS I/O User's Reference Manual's pseudoterminal chapter documents, and
+not something `LOGGER.C` ever exercises (it reads real keyboard hardware, where each
+keystroke is a genuine interrupt, not an async `PTD$WRITE` completion). Fixing it from
+the master side would need either VMS kernel-level knowledge of `FTDRIVER`'s internal
+read-wake conditions (not published, VMS isn't open source) or extensive experimentation
+with Open SIMH's own terminal/timer emulation fidelity - both substantial, open-ended
+undertakings rather than a concrete next step. Stopping the deep dig here.
+
+### Still open
+
+- The precise mechanism inside `FTDRIVER` (or its SIMH emulation) that fails to re-wake
+  a pending terminal read for trickled `PTD$WRITE` input - not resolvable from
+  application-level code or published documentation; would need VMS kernel source or
+  deep SIMH terminal-timing investigation.
+- A possible, not-yet-tried angle: coalescing several small pending writes into fewer,
+  larger `PTD$WRITE` calls when the SSH channel's circular buffer already has more than
+  one byte queued (common-channel.c's `writechannel_fallback()` already writes
+  `circ_len1` in one call - the real constraint is network/SSH-channel delivery timing of
+  genuinely separate keystrokes, which coalescing on our side can't change for a human
+  typing one key at a time).
+- `FULL_DUPLEX_TERMINAL.MAR` (section 31, pulled but not read closely) may still be worth
+  a look, though section 32's direct AST evidence makes a different explanation unlikely.
+- Everything else already listed in sections 17-31's "Still open" that this section
   doesn't touch.
