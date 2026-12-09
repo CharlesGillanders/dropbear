@@ -3150,10 +3150,9 @@ not researched yet.
 
 - The `SHOW USERS`/`JIB$T_USERNAME` display-name gap above.
 - `SYS$SCAN_INTRUSION` still isn't wired up (break-in evasion bookkeeping).
-- No `LOGIN.COM` execution, no `SET DEFAULT` to the account's real home directory, no
-  `SYS$LOGIN`/`SYS$SCRATCH` logical names - `vms_pty_spawn_dcl()` runs `DCL.EXE` with the
-  right identity/privileges/quotas but none of `LOGINOUT`'s usual environment setup.
-  Documented v1 scope limitation, not forgotten.
+- No `LOGIN.COM` execution, no `SYS$LOGIN`/`SYS$SCRATCH` logical names - the real home
+  *directory* is now set (see section 43), but nothing else `LOGINOUT`'s usual
+  environment setup would normally do.
 - The pubkey-auth question raised mid-session: once a session is already pubkey-
   authenticated as a specific VMS username, this port should skip the whole
   `Username:`/`Password:` dialog and `SYS$HASH_PASSWORD` comparison entirely, going
@@ -3161,3 +3160,81 @@ not researched yet.
   not yet implemented, but the split in `vms_authenticate()` needed to support it
   (lookup logic vs. the hash-comparison step) already exists as separate, separable
   code.
+
+## 43. Phase 3: fixed the real home-directory gap - a genuine, reproducible echo
+corruption found and contained, not fully root-caused (2026-12-09)
+
+Section 42 left `DCL.EXE` defaulting to `SYS$SYSROOT:[SYSMGR]` on login, since nothing
+in this port's design ever runs `LOGINOUT`'s own UAF-based home-directory lookup.
+Confirmed directly via `SHOW DEFAULT` over a real session before touching any code.
+
+**The fix itself (works correctly, confirmed every time):** `vms_authenticate()` now
+also fetches `UAI$_DEFDEV`/`UAI$_DEFDIR` via the same `SYS$GETUAI` call already used for
+quotas (`vms/vms_pty.c`'s `vms_authenticate()`), and `vms_pty_read_ast()` (the real
+pty's `PTD$READ` completion AST) watches for DCL's very first idle `"$ "` prompt right
+after `vms_pty_spawn_dcl()`, then injects `SET DEFAULT <device>:<directory>\r` once.
+Two genuine bugs found getting this working:
+
+- **`UAI$_DEFDEV`/`UAI$_DEFDIR` are VMS counted strings, not C strings or space-padded
+  fixed fields.** A raw hex dump (not guesswork) showed the real layout: one length
+  byte, then exactly that many real characters, then unrelated padding - e.g.
+  `05 44 55 41 31 3a ...` for `"DUA1:"` (`0x05` = length 5, then `D`,`U`,`A`,`1`,`:`).
+  Earlier attempts to "trim trailing spaces" or "trim leading and trailing spaces"
+  both looked plausible and both produced subtly wrong strings (`"DUA1:  [TESTSSH]"`,
+  extra spaces in the middle) because they were trimming whitespace off something that
+  was never a whitespace-padded string to begin with. Fixed by unpacking the
+  length-prefixed format directly.
+- **The "$" prompt is detected across `PTD$READ` chunk boundaries, not within one
+  chunk.** A real read can split or batch DCL's output arbitrarily (confirmed directly:
+  `SYLOGIN.COM`'s banner and the first prompt arrived as one combined chunk in one
+  test run). `pty->setup_last2[2]` tracks the trailing two bytes seen so far across
+  chunks, independent of any single chunk's own length - the per-chunk-length
+  heuristic tried first was unreliable for exactly this reason.
+
+**A design choice reversed mid-session:** the first version tried to *hide* the
+injected exchange from the real user (suppress ring-buffer output until a second `"$"`
+confirmed it had completed), to make it invisible. Dropped after testing showed a real
+race: the client can send its own next command the moment it sees ANY exposed prompt,
+which can land on the wire before this port's own suppression logic has resolved,
+interleaving the client's and this port's writes on DCL's single input stream.
+Letting the command be visible instead - one extra, harmless `"$ SET DEFAULT ..."` line
+during login - needs no suppression and has no race of that kind to get wrong.
+
+**A second bug, found immediately after the above: issuing the injected `PTD$WRITE`
+from inside the `PTD$READ` completion AST itself corrupts a later, unrelated write.**
+Isolated by direct A/B testing, not inference: with the `SET DEFAULT` injection
+disabled entirely, three rapid-fire client commands sent with zero delay between them
+(`SHOW TIME`, `SHOW USERS`, `LOGOUT`) came back perfectly clean, every time. With the
+injection enabled - regardless of how much delay (0s to 3s) separated the client's own
+*subsequent* commands - a 4-byte slice of the injected command's own text (not the
+`WRITE_PAD_LEN` padding bytes; a real substring, e.g. `"UA1:"` or `"T DU"` from inside
+`"SET DEFAULT DUA1:[TESTSSH]\r"`, at different offsets on different runs) reliably
+resurfaces stuck to the front of the *next* client command's own echo, producing one
+harmless `%DCL-W-NOLBLS` or similar DCL parse warning before that command still
+executes correctly. Reproduces 100% of the time regardless of timing (ruling out a
+race), stopped being a hypothesis and became a confirmed fact once the A/B test above
+isolated it to "this one extra AST-context write, specifically" rather than to
+anything about multiple rapid writes in general.
+
+Deferring the actual `PTD$WRITE` out of the AST and into `vms_pty_read()` (the public,
+mainline-context dispatcher - `pty->setup_stage` 2 marks it pending; the AST only sets
+that flag) did not fix the corruption, but did rule out "being called from AST context"
+as the mechanism. A further attempt - after sending the command, wait for the *second*
+`"$"` (proof DCL had actually produced a new prompt, not just that `PTD$WRITE`'s
+queueing call had returned) before letting the client write again - was tried and
+dropped: when that second `"$"` wasn't recognized, the whole exchange hung instead,
+which is strictly worse than the cosmetic warning it was meant to fix. **Still open,
+not root-caused**: the leading candidate is some SIMH-emulated or genuine VMS `PTD$`
+echo/type-ahead buffering quirk tied to the specific byte sequence of one particular
+write, in the same family as section 37's `WRITE_PAD_LEN` finding - but unconfirmed.
+
+**What shipped, and why it's the right tradeoff for now:** `vms_pty.c` as committed
+blocks real client writes while `setup_stage != 0` (`vms_pty_write()`/
+`vms_pty_write_ready()`), performs the deferred `SET DEFAULT` write from
+`vms_pty_read()`, and opens the gate back up as soon as that write is queued (not
+waiting for confirmation, per the paragraph above). The directory fix itself is
+functionally correct and reproducibly verified (`SHOW DEFAULT` always reports the
+account's real directory, e.g. `DUA1:[TESTSSH]`, not `SYS$SYSROOT:[SYSMGR]`); login and
+logout always complete cleanly with correct accounting output, every time tested. The
+one remaining symptom is cosmetic: a single extra, harmless DCL warning line, once per
+login, that doesn't affect what command DCL actually executes next.

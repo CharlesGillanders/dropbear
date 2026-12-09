@@ -94,6 +94,8 @@ struct iosb { short status; short count; long dev_depend; };
  * section 40. The UAI$_ and PQL$_ item code values below are from this
  * VAX's own GNU_CC:[000000.INCLUDE.VMS]UAIDEF.H/PQLDEF.H, not guessed. */
 #define UAI$_UIC         6
+#define UAI$_DEFDEV      13
+#define UAI$_DEFDIR      14
 #define UAI$_PWD         18
 #define UAI$_LOGFAILS    20
 #define UAI$_SALT        21
@@ -208,6 +210,18 @@ struct VmsPty {
     char pending_username[33];
     char synth_out[1024];
     unsigned synth_head, synth_len;
+
+    /* PORTING.md section 42 (post-login setup): DCL.EXE run directly
+       defaults to SYS$SYSROOT:[SYSMGR], not the account's real home
+       directory (no LOGINOUT ever runs to do that lookup). setup_stage
+       drives a short, hidden-from-the-user exchange right after DCL's
+       first "$" prompt, auto-injecting "SET DEFAULT" before real
+       passthrough begins: 0 = none pending, 1 = waiting for DCL's first
+       "$" so the SET DEFAULT can be sent, 2 = sent, waiting for the
+       resulting "$" before exposing the session for real. */
+    int setup_stage;
+    char home_dir[80];
+    char setup_last2[2];
 };
 
 /* Appends to the pre-login synthetic output buffer (prompts, echoed
@@ -231,6 +245,7 @@ static void synth_append_str(VmsPty *pty, const char *s)
 
 static void vms_pty_read_ast(unsigned long astprm);
 static void vms_pty_write_ast(unsigned long astprm);
+static int vms_pty_write_running(VmsPty *pty, const void *buf, unsigned len);
 
 static void signal_pipe(VmsPty *pty)
 {
@@ -275,6 +290,56 @@ static void vms_pty_read_ast(unsigned long astprm)
 
     if (datalen < 0) datalen = 0;
     if (datalen > STAGE_LEN) datalen = STAGE_LEN;
+
+    /* PORTING.md section 42: right after DCL's very first "$" prompt,
+       inject a "SET DEFAULT" to the account's real home directory, so the
+       session doesn't start in SYS$SYSROOT:[SYSMGR] (what DCL.EXE
+       defaults to on its own, with no LOGINOUT ever running to look that
+       up). An earlier version of this tried to hide the exchange from the
+       real user by suppressing ring-buffer output until a second "$"
+       confirmed it had completed - dropped after testing showed a real
+       race: the client types its own next command the moment it sees the
+       exposed prompt, which can land on the wire before this port's own
+       "$" detection (a trailing-2-byte heuristic, since a real PTD$READ
+       can split or batch output arbitrarily) has resolved, interleaving
+       the two on DCL's single input stream. Letting the command be
+       visible - one extra, harmless "$ SET DEFAULT ..." line during
+       login - needs no suppression and so has no race to get wrong.
+       A second, subtler bug (also found by testing): issuing the actual
+       PTD$WRITE for this command from here, inside the PTD$READ
+       completion AST itself, corrupted later unrelated writes - a 4-byte
+       slice of this command's own text (not the write-pad bytes) would
+       resurface stuck to the front of a later, otherwise unrelated
+       command's echo. Removing just this one write and keeping
+       everything else (rapid consecutive real client writes, no AST
+       involved) proved perfectly clean, isolating it to writing from
+       AST context specifically. Deferred: this only marks the command
+       pending (setup_stage 2); vms_pty_read(), the public/mainline
+       dispatcher, performs the real write once control returns there.
+       A third attempt - waiting for the resulting second "$" (proof the
+       driver's echo had actually settled, not just that PTD$WRITE's
+       queueing call had returned) before letting the client write again
+       - was tried and dropped: it turned a cosmetic artifact into a
+       real hang when that second "$" wasn't recognized, which is worse.
+       What's left is a known, accepted gap: a 4-byte fragment of this
+       command's own text can still resurface once, stuck to the front
+       of the very next client command's echo, producing one harmless
+       DCL parse warning (confirmed: the command DCL actually executes
+       afterward is unaffected) - see PORTING.md section 42's "Still
+       open" list. */
+    if (pty->setup_stage == 1) {
+        if (datalen >= 2) {
+            pty->setup_last2[0] = data[datalen - 2];
+            pty->setup_last2[1] = data[datalen - 1];
+        } else if (datalen == 1) {
+            pty->setup_last2[0] = pty->setup_last2[1];
+            pty->setup_last2[1] = data[0];
+        }
+        if (pty->setup_last2[0] == '$' && pty->setup_last2[1] == ' ') {
+            pty->setup_stage = 2;
+        }
+    }
+
     for (i = 0; i < datalen && pty->ring_count < RING_SIZE; i++) {
         pty->ring[pty->ring_tail] = data[i];
         pty->ring_tail = (pty->ring_tail + 1) % RING_SIZE;
@@ -428,7 +493,8 @@ VmsPty *vms_pty_create(char *devname, unsigned devname_len)
 #define VMS_QUOTA_BUF_LEN 128
 static int vms_authenticate(const char *username, char *candidate_pwd,
                              unsigned long *uic_out, unsigned long privmask_out[2],
-                             long *pri_out, unsigned char *quota_buf, unsigned *quota_len)
+                             long *pri_out, unsigned char *quota_buf, unsigned *quota_len,
+                             char *homedir_out, unsigned homedir_out_len)
 {
     struct dsc$descriptor_s usr_dsc;
     struct getdvi_item items[17]; /* 16 real items + 1 zeroed terminator */
@@ -498,19 +564,52 @@ static int vms_authenticate(const char *username, char *candidate_pwd,
 
     /* A second GETUAI call for the remaining quotas - the item list above
        already has 16 slots filled (this port's struct getdvi_item array
-       size), PGFLQUOTA/BYTLM/JTQUOTA need their own call. */
+       size), PGFLQUOTA/BYTLM/JTQUOTA need their own call. Also fetches
+       UAI$_DEFDEV/UAI$_DEFDIR here (PORTING.md section 42's "Still open" -
+       DCL.EXE run directly, with no LOGINOUT, defaults to
+       SYS$SYSROOT:[SYSMGR], not the account's real home directory;
+       confirmed directly via SHOW DEFAULT over a real session). These are
+       counted strings, not fixed-size numeric items - buflen is the
+       buffer's capacity, retlenaddr gets the actual returned length. */
     {
-        struct getdvi_item items2[4];
+        struct getdvi_item items2[6];
+        char defdev[16], defdir[64];
+        unsigned short defdev_len = 0, defdir_len = 0;
         memset(items2, 0, sizeof(items2));
+        memset(defdev, 0, sizeof(defdev));
+        memset(defdir, 0, sizeof(defdir));
         items2[0].buflen = sizeof(pgflquota); items2[0].itmcod = UAI$_PGFLQUOTA; items2[0].bufaddr = &pgflquota;
         items2[1].buflen = sizeof(bytlm); items2[1].itmcod = UAI$_BYTLM; items2[1].bufaddr = &bytlm;
         items2[2].buflen = sizeof(jtquota); items2[2].itmcod = UAI$_JTQUOTA; items2[2].bufaddr = &jtquota;
+        items2[3].buflen = sizeof(defdev) - 1; items2[3].itmcod = UAI$_DEFDEV;
+        items2[3].bufaddr = defdev; items2[3].retlenaddr = &defdev_len;
+        items2[4].buflen = sizeof(defdir) - 1; items2[4].itmcod = UAI$_DEFDIR;
+        items2[4].bufaddr = defdir; items2[4].retlenaddr = &defdir_len;
         contxt = 0xffffffffUL;
         status = SYS$GETUAI(0, &contxt, &usr_dsc, items2, &getuai_iosb, 0, 0);
         if (!(status & 1)) {
             memset(candidate_pwd, 0, strlen(candidate_pwd));
             return 0;
         }
+        /* Confirmed via a raw hex dump (this session): UAI$_DEFDEV/
+           UAI$_DEFDIR don't come back as plain C strings at all - byte 0
+           is a length count, followed by exactly that many real
+           characters (e.g. 05 'D' 'U' 'A' '1' ':' for "DUA1:"), then
+           unrelated padding - retlenaddr just reports the buffer as fully
+           written, not the real content length. Unpack the counted-string
+           format directly instead of trying to trim whitespace off what
+           looked like (but wasn't) a space-padded C string. */
+        {
+            unsigned char dev_n = (unsigned char)defdev[0];
+            unsigned char dir_n = (unsigned char)defdir[0];
+            if (dev_n > sizeof(defdev) - 2) dev_n = sizeof(defdev) - 2;
+            if (dir_n > sizeof(defdir) - 2) dir_n = sizeof(defdir) - 2;
+            memmove(defdev, defdev + 1, dev_n);
+            defdev[dev_n] = '\0';
+            memmove(defdir, defdir + 1, dir_n);
+            defdir[dir_n] = '\0';
+        }
+        snprintf(homedir_out, homedir_out_len, "%s%s", defdev, defdir);
     }
 
     if (flags & UAI$M_DISACNT) {
@@ -624,6 +723,10 @@ static int vms_pty_spawn_dcl(VmsPty *pty, unsigned long uic,
     }
 
     pty->logged_in = 1;
+    /* PORTING.md section 42: setup_stage 1 holds vms_pty_read_ast() in a
+       hidden mode until DCL's first "$" prompt - see there for why. */
+    pty->setup_stage = (pty->home_dir[0] != '\0') ? 1 : 0;
+    pty->setup_last2[0] = pty->setup_last2[1] = 0;
     queue_read(pty);
     return 0;
 }
@@ -846,7 +949,8 @@ static void vms_login_process_byte(VmsPty *pty, unsigned char c)
             synth_append_str(pty, "\r\n");
 
             if (vms_authenticate(pty->pending_username, pwd_copy, &uic, privmask,
-                                  &pri, quota_buf, &quota_len)) {
+                                  &pri, quota_buf, &quota_len,
+                                  pty->home_dir, sizeof(pty->home_dir))) {
                 memset(pty->pending_username, 0, sizeof(pty->pending_username));
                 vms_pty_spawn_dcl(pty, uic, privmask, pri, quota_buf, quota_len);
             } else {
@@ -897,6 +1001,17 @@ static int vms_pty_write_prelogin(VmsPty *pty, const void *buf, unsigned len)
 int vms_pty_read(VmsPty *pty, void *buf, unsigned len)
 {
     if (!pty->logged_in) return vms_pty_read_prelogin(pty, buf, len);
+    /* PORTING.md section 42: perform the deferred "SET DEFAULT" write
+       here, in mainline context (not the PTD$READ completion AST that
+       noticed the prompt and set setup_stage to 2 - see the comment at
+       that call site for why). */
+    if (pty->setup_stage == 2 && !pty->write_busy) {
+        char cmd[96];
+        int n = snprintf(cmd, sizeof(cmd), "SET DEFAULT %s\r", pty->home_dir);
+        if (vms_pty_write_running(pty, cmd, (unsigned)n) > 0) {
+            pty->setup_stage = 0;
+        }
+    }
     return vms_pty_read_running(pty, buf, len);
 }
 
@@ -906,6 +1021,20 @@ int vms_pty_write(VmsPty *pty, const void *buf, unsigned len)
         if (pty->eof) { errno = EIO; return -1; }
         return vms_pty_write_prelogin(pty, buf, len);
     }
+    /* PORTING.md section 42: hold off on any real client keystroke while
+       the post-login "SET DEFAULT" setup is still in flight (setup_stage
+       1 = waiting for DCL's first prompt to send it). Without this, a
+       client that sends its own first command right after seeing ANY "$"
+       in the stream (DCL/SYLOGIN.COM output is full of them, e.g.
+       "F$VERIFY") can race this port's own injected write, interleaving
+       the two on DCL's single input stream - confirmed directly: a
+       fragment of the injected command's own argument text ended up
+       prepended to the client's next command, as a real (if harmless)
+       DCL parse error, not just a display artifact. EAGAIN here is
+       already a tolerated, retried condition (see the write_busy case
+       just below and PORTING.md sections 34-36), so this is the same
+       backpressure mechanism, not a new one. */
+    if (pty->setup_stage != 0) { errno = EAGAIN; return -1; }
     return vms_pty_write_running(pty, buf, len);
 }
 
@@ -925,7 +1054,7 @@ int vms_pty_is_eof(VmsPty *pty)
 
 int vms_pty_write_ready(VmsPty *pty)
 {
-    return !pty->write_busy;
+    return !pty->write_busy && pty->setup_stage == 0;
 }
 
 unsigned long vms_pty_pid(VmsPty *pty)
