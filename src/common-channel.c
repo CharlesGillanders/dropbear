@@ -525,11 +525,6 @@ static int writechannel(struct Channel* channel, int fd, circbuffer *cbuf,
 	const unsigned char *moredata, unsigned int *morelen) {
 	int ret = DROPBEAR_SUCCESS;
 	TRACE(("enter writechannel fd %d", fd))
-#ifdef __VMS
-	dropbear_log(LOG_INFO, "VMSDBG: writechannel called fd=%d vms_pty=%p morelen=%u",
-	             fd, (void*)channel->vms_pty, morelen ? *morelen : 0);
-	fflush(stderr);
-#endif
 #ifdef HAVE_WRITEV
 	ret = writechannel_writev(channel, fd, cbuf, moredata, morelen);
 #else
@@ -862,11 +857,6 @@ void common_recv_msg_channel_data(struct Channel *channel, int fd,
 	int res;
 
 	TRACE(("enter recv_msg_channel_data"))
-
-#ifdef __VMS
-	dropbear_log(LOG_INFO, "VMSDBG: common_recv_msg_channel_data called fd=%d cbuf=%p", fd, (void*)cbuf);
-	fflush(stderr);
-#endif
 
 	if (channel->recv_eof) {
 		dropbear_exit("Received data after eof");

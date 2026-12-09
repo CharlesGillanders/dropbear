@@ -447,13 +447,26 @@ static int vms_authenticate(const char *username, char *candidate_pwd,
     unsigned offset;
     unsigned char *qp;
     struct dsc$descriptor_s pwd_dsc;
+    char upper_username[33];
+    unsigned ui;
 
     memset(uic_out, 0, sizeof(*uic_out));
     privmask_out[0] = privmask_out[1] = 0;
 
-    usr_dsc.dsc$w_length = (unsigned short)strlen(username);
+    /* VMS usernames are canonically uppercase in SYSUAF - PURDY_S folds
+       the username into the password hash, so a lowercase-vs-uppercase
+       mismatch here would silently compute a different hash even with
+       the exact right password (PORTING.md section 42's own worked
+       example upcases via STR$UPCASE before hashing, for this reason). */
+    for (ui = 0; ui < sizeof(upper_username) - 1 && username[ui]; ui++) {
+        char c = username[ui];
+        upper_username[ui] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+    }
+    upper_username[ui] = '\0';
+
+    usr_dsc.dsc$w_length = (unsigned short)strlen(upper_username);
     usr_dsc.dsc$b_dtype = DSC$K_DTYPE_T; usr_dsc.dsc$b_class = DSC$K_CLASS_S;
-    usr_dsc.dsc$a_pointer = (char *)username;
+    usr_dsc.dsc$a_pointer = upper_username;
 
     memset(items, 0, sizeof(items));
 #define ADD_ITEM(code, addr, len) \
@@ -505,6 +518,16 @@ static int vms_authenticate(const char *username, char *candidate_pwd,
         return 0;
     }
 
+    /* VMS passwords are case-insensitive by default (upcased before
+       hashing/storing, unless the account has mixed-case passwords
+       enabled) - uppercase here too, same reasoning as the username
+       above, so a correct password typed in its natural case still
+       matches the hash AUTHORIZE/LOGINOUT computed from the uppercased
+       form. */
+    for (ui = 0; ui < strlen(candidate_pwd); ui++) {
+        char c = candidate_pwd[ui];
+        if (c >= 'a' && c <= 'z') candidate_pwd[ui] = (char)(c - 'a' + 'A');
+    }
     pwd_dsc.dsc$w_length = (unsigned short)strlen(candidate_pwd);
     pwd_dsc.dsc$b_dtype = DSC$K_DTYPE_T; pwd_dsc.dsc$b_class = DSC$K_CLASS_S;
     pwd_dsc.dsc$a_pointer = candidate_pwd;
@@ -800,8 +823,6 @@ static int vms_pty_write_running(VmsPty *pty, const void *buf, unsigned len)
    line completes. */
 static void vms_login_process_byte(VmsPty *pty, unsigned char c)
 {
-    dropbear_log(LOG_INFO, "VMSDBG: process_byte c=%%X%02X collecting_password=%d line_len=%u",
-                 (unsigned)c, pty->collecting_password, pty->line_len);
     if (c == '\r' || c == '\n') {
         pty->line_buf[pty->line_len] = '\0';
         if (!pty->collecting_password) {
@@ -857,8 +878,6 @@ static int vms_pty_write_prelogin(VmsPty *pty, const void *buf, unsigned len)
     const unsigned char *p = (const unsigned char *)buf;
     unsigned i;
 
-    dropbear_log(LOG_INFO, "VMSDBG: write_prelogin called len=%u", len);
-    fflush(stderr);
     for (i = 0; i < len; i++) {
         vms_login_process_byte(pty, p[i]);
         if (pty->logged_in || pty->eof) { i++; break; }

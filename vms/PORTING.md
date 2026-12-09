@@ -3113,28 +3113,42 @@ dialog now completes over a real SSH connection.
   this twice in a row before checking the uploaded file's content directly
   (`SEARCH DUA1:[DB.SRC]COMMON-CHANNEL.C <marker-string>`) to confirm it actually arrived.
 
-**Still open, actively being debugged:** with the above fixed, the dialog now reaches
-`vms_authenticate()` for real - and it rejects `TESTSSH`'s actual, known-correct password
-(`"%LOGIN-F-INVPWD, user authorization failure"`) every time. This is a bug in the
-lookup/hash/compare logic itself (`SYS$GETUAI` item fetch, or the `SYS$HASH_PASSWORD`
-call's arguments, or the comparison), not in anything described above as fixed. Prime
-suspects not yet checked: whether the two separate `SYS$GETUAI` calls (one item-list
-array didn't have room for every quota) are actually both succeeding; whether `UAI$_PWD`
-and the `SYS$HASH_PASSWORD` output are being compared in a way that's sensitive to
-uninitialized padding/alignment in the two `unsigned long[2]` buffers; and whether the
-username descriptor passed to `SYS$HASH_PASSWORD` needs to be upcased first (VMS
-usernames are case-folded to uppercase in `SYSUAF` - `PURDY_S` folds the username into
-the hash, so a case mismatch there would silently produce a different hash even with
-the exact right password).
+**Found and fixed the password-rejection bug too: both the username and the password
+need upcasing before hashing, not just the username.** Added targeted `dropbear_log`
+diagnostics inside `vms_authenticate()` itself (one line after each `SYS$GETUAI` call,
+one before the `DISACNT` check, one after `SYS$HASH_PASSWORD`) and found both `GETUAI`
+calls succeeding, `DISACNT` clear, and `SYS$HASH_PASSWORD` itself returning success -
+but with a computed hash that simply didn't match the stored one. VMS passwords are
+case-insensitive by default (upcased before hashing/storing, unless an account has
+mixed-case passwords specifically enabled) - `TESTSSH`'s real password has lowercase
+characters, and this port's code was hashing it exactly as typed, not as
+`AUTHORIZE`/`LOGINOUT` would have upcased it when the stored hash was originally
+computed. **Fixed** by uppercasing the password (alongside the username, already
+upcased defensively per the FAQ's own worked example) immediately before the
+`SYS$HASH_PASSWORD` call. Confirmed with the same diagnostics: computed and stored
+hashes now match, and - for the first time in this entire project - **a complete,
+successful SSH login and logout, with real `SYSUAF` password validation, over a real
+SSH connection**: `Username:`/`Password:` dialog, `SYLOGIN.COM`'s own echoed setup,
+a genuine `$` prompt, `SHOW USERS`, `LOGOUT`, and full accounting output, all correct.
+
+All temporary diagnostics (in both `vms/vms_pty.c` and `src/common-channel.c`) have
+been removed; rebuilt clean and reconfirmed the same successful login+logout against
+the cleaned-up production code, not just the diagnostic build.
+
+**One real, non-cosmetic-but-not-security-relevant gap found along the way:**
+`SHOW USERS` reports the new session as `SYSTEM`, not `TESTSSH`. The *security-relevant*
+identity (UIC, privileges, quotas - all passed directly to `SYS$CREPRC` from the
+`SYS$GETUAI` lookup) is correctly `TESTSSH`'s own, so access control is right; what's
+wrong is purely the display name (`JIB$T_USERNAME`), which this port never sets and
+which defaults to being inherited from the *creating* process (the dropbear server
+itself) since `LOGINOUT` - which would normally set it via its own UAF-to-username
+reverse lookup - never runs in this design. Not yet fixed; likely needs a privileged
+call this port's detached process would need granted (`$SETUAI`-on-self, or similar) -
+not researched yet.
 
 ### Still open
 
-- The `vms_authenticate()` password-rejection bug above - the actual next step.
-- Temporary `dropbear_log`+`fflush(stderr)` diagnostics are still present in
-  `vms_login_process_byte()`/`vms_pty_write_prelogin()` (`vms/vms_pty.c`) and
-  `writechannel()`/`common_recv_msg_channel_data()` (`src/common-channel.c`) - remove
-  once the auth bug above is resolved and this is working end-to-end.
-- Nothing from this section is committed yet.
+- The `SHOW USERS`/`JIB$T_USERNAME` display-name gap above.
 - `SYS$SCAN_INTRUSION` still isn't wired up (break-in evasion bookkeeping).
 - No `LOGIN.COM` execution, no `SET DEFAULT` to the account's real home directory, no
   `SYS$LOGIN`/`SYS$SCRATCH` logical names - `vms_pty_spawn_dcl()` runs `DCL.EXE` with the
