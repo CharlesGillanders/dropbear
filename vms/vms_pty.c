@@ -73,9 +73,68 @@ int SYS$GETDVIW(unsigned long efn, unsigned short chan, void *devnam,
 int SYS$CREPRC(unsigned long *pidadr, void *image, void *input, void *output,
                void *error, void *prvadr, void *quota, void *procname,
                unsigned long uic, long prio, void *itmlst, unsigned long flags);
+int SYS$GETUAI(unsigned long efn, void *contxt, void *usrnam, void *itmlst,
+               void *iosb, void *astadr, unsigned long astprm);
+int SYS$HASH_PASSWORD(void *pwd, unsigned char alg, unsigned short salt,
+                       void *usrnam, void *hash);
 
 struct getdvi_item { unsigned short buflen, itmcod; void *bufaddr; unsigned short *retlenaddr; };
 struct iosb { short status; short count; long dev_depend; };
+
+/* PORTING.md sections 40-42: real LOGINOUT.EXE authentication, under
+ * PRC$M_INTER, never delivers its own "$" prompt to this pty once DCL
+ * takes over (confirmed root cause - every flag combination that makes
+ * LOGINOUT show a real Username:/Password: dialog hits this; every
+ * combination that avoids it skips real authentication too). The fix:
+ * this port now does the authentication itself (the same technique
+ * LOGINOUT uses internally, documented and VAX-compatible - confirmed by
+ * a link test; VMS's newer $ACM/$ACMW facility that LOGINOUT uses on
+ * modern OpenVMS was confirmed NOT to exist on this VAX the same way),
+ * then runs DCL.EXE directly - proven clean over this exact pty in
+ * section 40. The UAI$_ and PQL$_ item code values below are from this
+ * VAX's own GNU_CC:[000000.INCLUDE.VMS]UAIDEF.H/PQLDEF.H, not guessed. */
+#define UAI$_UIC         6
+#define UAI$_PWD         18
+#define UAI$_LOGFAILS    20
+#define UAI$_SALT        21
+#define UAI$_ENCRYPT     22
+#define UAI$_PRI         47
+#define UAI$_PRIV        31
+#define UAI$_FLAGS       35
+#define UAI$_BIOLM       53
+#define UAI$_DIOLM       54
+#define UAI$_TQCNT       55
+#define UAI$_ASTLM       56
+#define UAI$_ENQLM       57
+#define UAI$_FILLM       58
+#define UAI$_WSQUOTA     60
+#define UAI$_DFWSCNT     61
+#define UAI$_WSEXTENT    62
+#define UAI$_PGFLQUOTA   63
+#define UAI$_BYTLM       65
+#define UAI$_JTQUOTA     67
+#define UAI$M_DISACNT    0x10   /* bit in UAI$_FLAGS - AUTHORIZE's DISUSER */
+
+#define PQL$_LISTEND     0
+#define PQL$_ASTLM       1
+#define PQL$_BIOLM       2
+#define PQL$_BYTLM       3
+#define PQL$_DIOLM       5
+#define PQL$_FILLM       6
+#define PQL$_PGFLQUOTA   7
+#define PQL$_TQELM       9
+#define PQL$_WSQUOTA     10
+#define PQL$_WSDEFAULT   11
+#define PQL$_ENQLM       12
+#define PQL$_WSEXTENT    13
+#define PQL$_JTQUOTA     14
+
+/* Maximum failed login attempts before disconnecting - matches the
+   spirit of VMS's own LGI_BRK_LIM, though break-in evasion bookkeeping
+   itself (SYS$SCAN_INTRUSION) isn't wired up yet - see PORTING.md
+   section 42 "Still open". */
+#define VMS_LOGIN_MAX_ATTEMPTS 3
+#define VMS_LOGIN_LINE_MAX 32
 
 #define PAGE_SIZE 512
 /* The aligned region is split into three equal-sized staging buffers: the
@@ -132,9 +191,43 @@ struct VmsPty {
     int pipe_rd, pipe_wr;  /* loopback TCP socket pair standing in for a
                                Unix self-pipe (no socketpair()/AF_UNIX here) */
 
-    unsigned long pid;     /* LOGINOUT's pid, informational only for now -
+    unsigned long pid;     /* DCL's pid, informational only for now -
                                see PORTING.md on exit-status simplifications */
+
+    /* PORTING.md sections 40-42: pre-login credential capture, replacing
+       LOGINOUT.EXE's own broken-over-this-pty interactive dialog. Before
+       logged_in, this pty's real PTD$ channel isn't attached to anything
+       yet (no process spawned) - vms_pty_read()/vms_pty_write() work
+       against synth_out/the line-collection state below instead of real
+       PTD$READ/PTD$WRITE. */
+    int logged_in;
+    int collecting_password;
+    int login_attempts;
+    char line_buf[VMS_LOGIN_LINE_MAX + 1];
+    unsigned line_len;
+    char pending_username[33];
+    char synth_out[1024];
+    unsigned synth_head, synth_len;
 };
+
+/* Appends to the pre-login synthetic output buffer (prompts, echoed
+   username characters, failure messages) that vms_pty_read() drains
+   before the real pty is attached to anything. Silently truncates on
+   overflow - every caller only ever appends a short, fixed message, so
+   this is a safety net, not an expected path. */
+static void synth_append(VmsPty *pty, const char *s, unsigned len)
+{
+    unsigned i;
+    for (i = 0; i < len && pty->synth_len < sizeof(pty->synth_out); i++) {
+        pty->synth_out[(pty->synth_head + pty->synth_len) % sizeof(pty->synth_out)] = s[i];
+        pty->synth_len++;
+    }
+}
+
+static void synth_append_str(VmsPty *pty, const char *s)
+{
+    synth_append(pty, s, (unsigned)strlen(s));
+}
 
 static void vms_pty_read_ast(unsigned long astprm);
 static void vms_pty_write_ast(unsigned long astprm);
@@ -320,33 +413,167 @@ VmsPty *vms_pty_create(char *devname, unsigned devname_len)
     return pty;
 }
 
-int vms_pty_start(VmsPty *pty)
+/* Looks up a username's authentication/environment data via SYS$GETUAI,
+ * hashes candidate_pwd the same way (SYS$HASH_PASSWORD) and compares it
+ * against the stored hash - the documented, VAX-compatible technique for
+ * emulating LOGINOUT's own authentication without its interactive dialog
+ * (PORTING.md section 41; VMS's newer $ACM/$ACMW, which LOGINOUT uses
+ * internally on current OpenVMS, doesn't exist on VAX - confirmed by a
+ * link test). Zeroes candidate_pwd's own stack copy before returning
+ * regardless of outcome. Returns 1 and fills *uic/privmask/pri/quota_buf
+ * on success, 0 otherwise (bad password, disabled account, or lookup
+ * failure - all treated the same to the caller, matching LOGINOUT's own
+ * generic "authorization failure"). quota_buf must be at least
+ * VMS_QUOTA_BUF_LEN bytes; *quota_len gets the actual length used. */
+#define VMS_QUOTA_BUF_LEN 128
+static int vms_authenticate(const char *username, char *candidate_pwd,
+                             unsigned long *uic_out, unsigned long privmask_out[2],
+                             long *pri_out, unsigned char *quota_buf, unsigned *quota_len)
+{
+    struct dsc$descriptor_s usr_dsc;
+    struct getdvi_item items[17]; /* 16 real items + 1 zeroed terminator */
+    int n = 0, status;
+    unsigned long contxt = 0xffffffffUL;
+    struct iosb getuai_iosb;
+    unsigned char alg = 0;
+    unsigned short salt = 0;
+    unsigned long stored_pwd[2] = {0, 0};
+    unsigned long computed_pwd[2] = {0, 0};
+    unsigned long flags = 0;
+    long pri = 4;
+    unsigned long biolm = 18, diolm = 18, tqcnt = 10, astlm = 20, enqlm = 20,
+                  fillm = 40, wsquota = 512, dfwscnt = 256, wsextent = 1024,
+                  pgflquota = 40000, bytlm = 40000, jtquota = 4096;
+    unsigned offset;
+    unsigned char *qp;
+    struct dsc$descriptor_s pwd_dsc;
+
+    memset(uic_out, 0, sizeof(*uic_out));
+    privmask_out[0] = privmask_out[1] = 0;
+
+    usr_dsc.dsc$w_length = (unsigned short)strlen(username);
+    usr_dsc.dsc$b_dtype = DSC$K_DTYPE_T; usr_dsc.dsc$b_class = DSC$K_CLASS_S;
+    usr_dsc.dsc$a_pointer = (char *)username;
+
+    memset(items, 0, sizeof(items));
+#define ADD_ITEM(code, addr, len) \
+    do { items[n].buflen = (unsigned short)(len); items[n].itmcod = (code); \
+         items[n].bufaddr = (addr); items[n].retlenaddr = 0; n++; } while (0)
+    ADD_ITEM(UAI$_SALT, &salt, sizeof(salt));
+    ADD_ITEM(UAI$_ENCRYPT, &alg, sizeof(alg));
+    ADD_ITEM(UAI$_PWD, stored_pwd, sizeof(stored_pwd));
+    ADD_ITEM(UAI$_UIC, uic_out, sizeof(*uic_out));
+    ADD_ITEM(UAI$_PRIV, privmask_out, sizeof(unsigned long) * 2);
+    ADD_ITEM(UAI$_FLAGS, &flags, sizeof(flags));
+    ADD_ITEM(UAI$_PRI, &pri, sizeof(pri));
+    ADD_ITEM(UAI$_BIOLM, &biolm, sizeof(biolm));
+    ADD_ITEM(UAI$_DIOLM, &diolm, sizeof(diolm));
+    ADD_ITEM(UAI$_TQCNT, &tqcnt, sizeof(tqcnt));
+    ADD_ITEM(UAI$_ASTLM, &astlm, sizeof(astlm));
+    ADD_ITEM(UAI$_ENQLM, &enqlm, sizeof(enqlm));
+    ADD_ITEM(UAI$_FILLM, &fillm, sizeof(fillm));
+    ADD_ITEM(UAI$_WSQUOTA, &wsquota, sizeof(wsquota));
+    ADD_ITEM(UAI$_DFWSCNT, &dfwscnt, sizeof(dfwscnt));
+    ADD_ITEM(UAI$_WSEXTENT, &wsextent, sizeof(wsextent));
+#undef ADD_ITEM
+
+    status = SYS$GETUAI(0, &contxt, &usr_dsc, items, &getuai_iosb, 0, 0);
+    if (!(status & 1)) {
+        memset(candidate_pwd, 0, strlen(candidate_pwd));
+        return 0;
+    }
+
+    /* A second GETUAI call for the remaining quotas - the item list above
+       already has 16 slots filled (this port's struct getdvi_item array
+       size), PGFLQUOTA/BYTLM/JTQUOTA need their own call. */
+    {
+        struct getdvi_item items2[4];
+        memset(items2, 0, sizeof(items2));
+        items2[0].buflen = sizeof(pgflquota); items2[0].itmcod = UAI$_PGFLQUOTA; items2[0].bufaddr = &pgflquota;
+        items2[1].buflen = sizeof(bytlm); items2[1].itmcod = UAI$_BYTLM; items2[1].bufaddr = &bytlm;
+        items2[2].buflen = sizeof(jtquota); items2[2].itmcod = UAI$_JTQUOTA; items2[2].bufaddr = &jtquota;
+        contxt = 0xffffffffUL;
+        status = SYS$GETUAI(0, &contxt, &usr_dsc, items2, &getuai_iosb, 0, 0);
+        if (!(status & 1)) {
+            memset(candidate_pwd, 0, strlen(candidate_pwd));
+            return 0;
+        }
+    }
+
+    if (flags & UAI$M_DISACNT) {
+        memset(candidate_pwd, 0, strlen(candidate_pwd));
+        return 0;
+    }
+
+    pwd_dsc.dsc$w_length = (unsigned short)strlen(candidate_pwd);
+    pwd_dsc.dsc$b_dtype = DSC$K_DTYPE_T; pwd_dsc.dsc$b_class = DSC$K_CLASS_S;
+    pwd_dsc.dsc$a_pointer = candidate_pwd;
+    status = SYS$HASH_PASSWORD(&pwd_dsc, alg, salt, &usr_dsc, computed_pwd);
+    memset(candidate_pwd, 0, strlen(candidate_pwd));
+    if (!(status & 1)) return 0;
+
+    if (computed_pwd[0] != stored_pwd[0] || computed_pwd[1] != stored_pwd[1]) {
+        return 0;
+    }
+
+    *pri_out = pri;
+
+    /* PQL$ quota list: {1-byte code, 4-byte value} pairs, PQL$_LISTEND-
+       terminated - built as raw bytes (not a struct) to avoid relying on
+       this compiler's struct-packing behavior for an unaligned byte+
+       longword layout (PORTING.md section 42). */
+    qp = quota_buf;
+    offset = 0;
+#define ADD_QUOTA(code, value) \
+    do { qp[offset++] = (code); memcpy(qp + offset, &(value), 4); offset += 4; } while (0)
+    ADD_QUOTA(PQL$_ASTLM, astlm);
+    ADD_QUOTA(PQL$_BIOLM, biolm);
+    ADD_QUOTA(PQL$_BYTLM, bytlm);
+    ADD_QUOTA(PQL$_DIOLM, diolm);
+    ADD_QUOTA(PQL$_FILLM, fillm);
+    ADD_QUOTA(PQL$_PGFLQUOTA, pgflquota);
+    ADD_QUOTA(PQL$_TQELM, tqcnt);
+    ADD_QUOTA(PQL$_WSQUOTA, wsquota);
+    ADD_QUOTA(PQL$_WSDEFAULT, dfwscnt);
+    ADD_QUOTA(PQL$_ENQLM, enqlm);
+    ADD_QUOTA(PQL$_WSEXTENT, wsextent);
+    ADD_QUOTA(PQL$_JTQUOTA, jtquota);
+#undef ADD_QUOTA
+    qp[offset++] = PQL$_LISTEND;
+    *quota_len = offset;
+
+    return 1;
+}
+
+/* Spawns DCL.EXE directly (not LOGINOUT.EXE - confirmed in PORTING.md
+ * section 40 that this is what actually delivers a working "$" prompt
+ * over this pty; LOGINOUT.EXE under PRC$M_INTER never does) with the
+ * now-authenticated account's real UIC/privileges/quotas/base priority,
+ * via PRC$M_DETACH alone (no PRC$M_INTER - that's the flag confirmed to
+ * break this). Starts the normal async PTD$READ/self-pipe machinery
+ * once spawned. Returns 0 on success, -1 on failure (pty->eof is also
+ * set on failure, for callers that check that instead). */
+static int vms_pty_spawn_dcl(VmsPty *pty, unsigned long uic,
+                              unsigned long privmask[2], long pri,
+                              unsigned char *quota_buf, unsigned quota_len)
 {
     int status;
     struct dsc$descriptor_s image_dsc, io_dsc, procnam_dsc;
-    static char image_str[] = "SYS$SYSTEM:LOGINOUT.EXE";
+    static char image_str[] = "SYS$SYSTEM:DCL.EXE";
     char devname[65];
     unsigned short devnam_len = 0;
     struct getdvi_item item_list[2];
     static unsigned long proc_counter = 0;
     char procnam_str[16];
 
-    /* Re-fetch the device name here (vms_pty_create already did once, but
-       keeping start() self-contained in case that changes) and build the
-       descriptors SYS$CREPRC needs. */
     memset(item_list, 0, sizeof(item_list));
     item_list[0].buflen = sizeof(devname) - 1;
     item_list[0].itmcod = MY_DVI_DEVNAM;
     item_list[0].bufaddr = devname;
     item_list[0].retlenaddr = &devnam_len;
     status = SYS$GETDVIW(0, pty->chan, 0, item_list, 0, 0, 0, 0);
-    if (!(status & 1)) return -1;
+    if (!(status & 1)) { pty->eof = 1; return -1; }
     devname[devnam_len < sizeof(devname) - 1 ? devnam_len : sizeof(devname) - 1] = '\0';
-
-    if (vms_make_selfpipe(&pty->pipe_rd, &pty->pipe_wr) < 0) {
-        dropbear_log(LOG_WARNING, "vms_pty_start: make_selfpipe failed");
-        return -1;
-    }
 
     image_dsc.dsc$w_length = (unsigned short)strlen(image_str);
     image_dsc.dsc$b_dtype = DSC$K_DTYPE_T; image_dsc.dsc$b_class = DSC$K_CLASS_S;
@@ -363,27 +590,110 @@ int vms_pty_start(VmsPty *pty)
     procnam_dsc.dsc$b_dtype = DSC$K_DTYPE_T; procnam_dsc.dsc$b_class = DSC$K_CLASS_S;
     procnam_dsc.dsc$a_pointer = procnam_str;
 
-    status = SYS$CREPRC(&pty->pid, &image_dsc, &io_dsc, &io_dsc, 0, 0, 0,
-                         &procnam_dsc, 0, 0, 0, PRC$M_DETACH | PRC$M_INTER);
+    status = SYS$CREPRC(&pty->pid, &image_dsc, &io_dsc, &io_dsc, &io_dsc,
+                         privmask, quota_buf, &procnam_dsc, uic, pri, 0,
+                         PRC$M_DETACH);
     if (!(status & 1)) {
-        dropbear_log(LOG_WARNING, "vms_pty_start: SYS$CREPRC failed, status=%%X%08lX",
+        dropbear_log(LOG_WARNING, "vms_pty_spawn_dcl: SYS$CREPRC failed, status=%%X%08lX",
                      (unsigned long)status);
-        close(pty->pipe_rd); close(pty->pipe_wr);
-        pty->pipe_rd = pty->pipe_wr = -1;
+        pty->eof = 1;
         return -1;
     }
 
+    pty->logged_in = 1;
     queue_read(pty);
-    if (pty->eof) {
-        close(pty->pipe_rd); close(pty->pipe_wr);
-        pty->pipe_rd = pty->pipe_wr = -1;
+    return 0;
+}
+
+/* Resets the pre-login line-collection state back to "waiting for a
+   username", optionally after writing a failure message - shared by
+   "wrong password" and "account disabled" outcomes, which this port
+   deliberately doesn't distinguish to the remote user (matching
+   LOGINOUT's own generic "User authorization failure" behaviour). */
+static void vms_login_retry_or_give_up(VmsPty *pty)
+{
+    pty->login_attempts++;
+    if (pty->login_attempts >= VMS_LOGIN_MAX_ATTEMPTS) {
+        synth_append_str(pty, "\r\n%LOGIN-F-TOOMANY, too many login failures\r\n");
+        pty->eof = 1;
+        signal_pipe(pty);
+        return;
+    }
+    synth_append_str(pty, "\r\n%LOGIN-F-INVPWD, user authorization failure\r\n\r\nUsername: ");
+    pty->collecting_password = 0;
+    pty->line_len = 0;
+    signal_pipe(pty);
+}
+
+int vms_pty_start(VmsPty *pty)
+{
+    if (vms_make_selfpipe(&pty->pipe_rd, &pty->pipe_wr) < 0) {
+        dropbear_log(LOG_WARNING, "vms_pty_start: make_selfpipe failed");
         return -1;
     }
+
+    /* PORTING.md sections 40-42: don't spawn anything yet - LOGINOUT.EXE's
+       own interactive Username:/Password: dialog never delivers its final
+       "$" prompt over this pty (confirmed root cause: PRC$M_INTER, needed
+       to make LOGINOUT show that dialog at all). Collect and validate
+       credentials this port's own way first (vms_pty_write() below), then
+       spawn DCL.EXE directly once authenticated. */
+    pty->logged_in = 0;
+    pty->collecting_password = 0;
+    pty->login_attempts = 0;
+    pty->line_len = 0;
+
+    /* PORTING.md section 42: svr-chansession.c's sesscheckclose() treats
+       chansess->pid == 0 (from vms_pty_pid(), below) as "the session
+       already exited" - a real, nonzero SYS$CREPRC pid used to arrive
+       here immediately, since vms_pty_start() used to spawn LOGINOUT
+       synchronously. Now that spawning is deferred until after
+       authentication, pid would stay 0 for the whole pre-login dialog,
+       making common-channel.c close channel->writefd right away (found
+       by adding diagnostic logging and seeing common_recv_msg_channel_data
+       get called with fd=-1 for the very first keystroke - the client's
+       typed username was being silently dropped, not lost in this port's
+       own code). A dummy nonzero sentinel here keeps that contract true
+       throughout pre-login; vms_pty_spawn_dcl() overwrites it with the
+       real pid once DCL.EXE actually starts. */
+    pty->pid = 1;
+
+    synth_append_str(pty, "\r\nUsername: ");
+    signal_pipe(pty);
 
     return pty->pipe_rd;
 }
 
-int vms_pty_read(VmsPty *pty, void *buf, unsigned len)
+/* Drains the pre-login synthetic output buffer (prompts/echo/failure
+   messages written by vms_login_process_byte() below) - used in place
+   of the real PTD$READ-fed ring buffer until logged_in. */
+static int vms_pty_read_prelogin(VmsPty *pty, void *buf, unsigned len)
+{
+    char drain[64];
+    unsigned copied = 0;
+
+    while (read(pty->pipe_rd, drain, sizeof(drain)) == sizeof(drain)) { }
+
+    if (pty->synth_len == 0) {
+        if (pty->eof) return 0;
+        errno = EAGAIN;
+        return -1;
+    }
+
+    while (copied < len && pty->synth_len > 0) {
+        ((unsigned char *)buf)[copied++] = pty->synth_out[pty->synth_head];
+        pty->synth_head = (pty->synth_head + 1) % sizeof(pty->synth_out);
+        pty->synth_len--;
+    }
+
+    if (pty->synth_len > 0 || pty->eof) {
+        signal_pipe(pty);
+    }
+
+    return (int)copied;
+}
+
+static int vms_pty_read_running(VmsPty *pty, void *buf, unsigned len)
 {
     char drain[64];
     unsigned copied;
@@ -443,7 +753,7 @@ int vms_pty_read(VmsPty *pty, void *buf, unsigned len)
     return (int)copied;
 }
 
-int vms_pty_write(VmsPty *pty, const void *buf, unsigned len)
+static int vms_pty_write_running(VmsPty *pty, const void *buf, unsigned len)
 {
     int status;
     unsigned n;
@@ -480,6 +790,104 @@ int vms_pty_write(VmsPty *pty, const void *buf, unsigned len)
     }
 
     return (int)n;
+}
+
+/* Processes one byte of remote-user keyboard input during the pre-login
+   dialog (PORTING.md sections 40-42): basic line editing (backspace),
+   echo for the username line only (matches NOECHO on a real VMS password
+   prompt - dropbear requested a server-side pty, so the SSH client isn't
+   echoing locally either), and triggers authentication once a password
+   line completes. */
+static void vms_login_process_byte(VmsPty *pty, unsigned char c)
+{
+    dropbear_log(LOG_INFO, "VMSDBG: process_byte c=%%X%02X collecting_password=%d line_len=%u",
+                 (unsigned)c, pty->collecting_password, pty->line_len);
+    if (c == '\r' || c == '\n') {
+        pty->line_buf[pty->line_len] = '\0';
+        if (!pty->collecting_password) {
+            if (pty->line_len == 0) {
+                synth_append_str(pty, "\r\nUsername: ");
+                return;
+            }
+            memcpy(pty->pending_username, pty->line_buf, pty->line_len + 1);
+            pty->collecting_password = 1;
+            pty->line_len = 0;
+            synth_append_str(pty, "\r\nPassword: ");
+        } else {
+            unsigned long uic, privmask[2];
+            long pri;
+            unsigned char quota_buf[VMS_QUOTA_BUF_LEN];
+            unsigned quota_len;
+            char pwd_copy[VMS_LOGIN_LINE_MAX + 1];
+
+            memcpy(pwd_copy, pty->line_buf, pty->line_len + 1);
+            pty->line_len = 0;
+            synth_append_str(pty, "\r\n");
+
+            if (vms_authenticate(pty->pending_username, pwd_copy, &uic, privmask,
+                                  &pri, quota_buf, &quota_len)) {
+                memset(pty->pending_username, 0, sizeof(pty->pending_username));
+                vms_pty_spawn_dcl(pty, uic, privmask, pri, quota_buf, quota_len);
+            } else {
+                vms_login_retry_or_give_up(pty);
+            }
+            memset(pwd_copy, 0, sizeof(pwd_copy));
+        }
+        return;
+    }
+
+    if (c == 0x7f || c == 0x08) { /* DEL or BS */
+        if (pty->line_len > 0) {
+            pty->line_len--;
+            if (!pty->collecting_password) synth_append_str(pty, "\b \b");
+        }
+        return;
+    }
+
+    if (c < 0x20 || c >= 0x7f) return; /* ignore other control characters */
+
+    if (pty->line_len < VMS_LOGIN_LINE_MAX) {
+        pty->line_buf[pty->line_len++] = (char)c;
+        if (!pty->collecting_password) synth_append(pty, (char *)&c, 1);
+    }
+}
+
+static int vms_pty_write_prelogin(VmsPty *pty, const void *buf, unsigned len)
+{
+    const unsigned char *p = (const unsigned char *)buf;
+    unsigned i;
+
+    dropbear_log(LOG_INFO, "VMSDBG: write_prelogin called len=%u", len);
+    fflush(stderr);
+    for (i = 0; i < len; i++) {
+        vms_login_process_byte(pty, p[i]);
+        if (pty->logged_in || pty->eof) { i++; break; }
+    }
+    signal_pipe(pty);
+
+    /* If authentication completed mid-buffer (a fast/scripted client sent
+       more than one line in one packet), forward whatever's left to the
+       now-real session instead of dropping it. */
+    if (pty->logged_in && i < len) {
+        vms_pty_write_running(pty, p + i, len - i);
+    }
+
+    return (int)len;
+}
+
+int vms_pty_read(VmsPty *pty, void *buf, unsigned len)
+{
+    if (!pty->logged_in) return vms_pty_read_prelogin(pty, buf, len);
+    return vms_pty_read_running(pty, buf, len);
+}
+
+int vms_pty_write(VmsPty *pty, const void *buf, unsigned len)
+{
+    if (!pty->logged_in) {
+        if (pty->eof) { errno = EIO; return -1; }
+        return vms_pty_write_prelogin(pty, buf, len);
+    }
+    return vms_pty_write_running(pty, buf, len);
 }
 
 void vms_pty_close(VmsPty *pty)

@@ -3040,3 +3040,110 @@ attempted yet, deliberately, pending the user's go-ahead given the scope.
   not decided.
 - Everything else already listed in section 40's "Still open" that this section
   doesn't touch.
+
+## 42. Phase 3: implemented the section 41 architecture - a genuine, severe
+    integration bug found and fixed along the way; the credential check itself
+    still rejects a known-correct password (2026-12-09)
+
+User said "do it" to section 41's proposed architecture, after an explicit check-in
+confirming they're fine with this port's own code now handling the plaintext VMS
+password in memory (a real reversal of `vms_pty.h`'s original "never touched by this
+code" design - flagged and confirmed before writing anything).
+
+**What got built, in `vms/vms_pty.c`:**
+- `vms_pty_start()` no longer spawns anything. It writes a synthetic `"Username: "`
+  prompt into a new `synth_out` ring buffer and returns immediately - `logged_in` is 0
+  from here until authentication succeeds.
+- `vms_pty_read()`/`vms_pty_write()` are now dispatchers: while `!logged_in`, reads
+  drain `synth_out` instead of the real `PTD$READ` ring, and writes go through
+  `vms_login_process_byte()` - a small line-editor (backspace, 32-char limit, CR/LF
+  terminates a line) that echoes the username line (appending to `synth_out`) but not
+  the password line (no real NOECHO needed - the SSH client isn't echoing locally
+  either, since this port requested a server-side pty).
+- On a complete password line, `vms_authenticate()` runs: `SYS$GETUAI` (two calls - the
+  `struct getdvi_item` item-list array this port already used for `SYS$GETDVIW` only
+  had room for a handful of entries) for `UAI$_SALT`/`UAI$_ENCRYPT`/`UAI$_PWD`/
+  `UAI$_UIC`/`UAI$_PRIV`/`UAI$_FLAGS` (checking `UAI$M_DISACNT`) plus every quota this
+  port could find an item code for, then `SYS$HASH_PASSWORD` on the typed password,
+  compared against the stored `UAI$_PWD` hash. All item code values came from this
+  VAX's own `GNU_CC:[000000.INCLUDE.VMS]UAIDEF.H`/`PQLDEF.H`, not a web mirror.
+- On success, `vms_pty_spawn_dcl()` runs `SYS$SYSTEM:DCL.EXE` directly via `SYS$CREPRC`
+  with the real UIC/privilege-mask/quota-list/base-priority from the lookup above, and
+  `PRC$M_DETACH` alone (no `PRC$M_INTER` - section 40's confirmed fix). The quota list
+  is built as raw bytes (byte code + longword value pairs, `PQL$_LISTEND`-terminated),
+  not a struct, to avoid relying on this compiler's packing behaviour for an
+  intentionally-unaligned layout.
+- On failure, up to `VMS_LOGIN_MAX_ATTEMPTS` (3) retries, then disconnect - matching the
+  spirit (not yet the mechanism - `SYS$SCAN_INTRUSION` isn't wired up) of VMS's own
+  `LGI_BRK_LIM`.
+
+**A real, severe bug found and fixed getting this far at all: a stale "is the session
+already over" check closed the write side before the first keystroke could arrive.**
+First attempt end-to-end (fresh `TESTSSH` key pair + `AUTHORIZED_KEYS.`, real `ssh -tt`
+via `pexpect`) showed `"Username: "` arriving correctly, but the typed reply never
+produced a `"Password: "` prompt - timed out every time, no matter what. Added
+temporary `dropbear_log`+`fflush(stderr)` diagnostics at the actual data-arrival point
+(`common_recv_msg_channel_data()` in `src/common-channel.c`) and found, after two
+different staging mistakes of this investigation's own (see below), that it was being
+called with `fd=-1` for the client's very first keystroke - the data was being silently
+dropped by `common-channel.c` itself, before ever reaching this port's new code.
+
+Root cause: `svr-chansession.c`'s `sesscheckclose()` returns `chansess->pid == 0` as "the
+session has already exited" (a VMS-specific convention, documented in its own comment,
+standing in for the SIGCHLD this platform doesn't have). `chansess->pid` comes from
+`vms_pty_pid()`, which returns `pty->pid` - and `pty->pid` is only ever set by
+`SYS$CREPRC`, which `vms_pty_start()` no longer calls. So for the entire pre-login
+dialog, `pty->pid` stayed at its zeroed-on-create value of 0, `sesscheckclose()` reported
+"already closed" on the very first check, and `common-channel.c`'s `checkclose()`
+immediately `SHUT_WR`'d `channel->writefd` - right after the prompt went out, before the
+user could ever type a reply. **Fixed** by setting `pty->pid = 1` (a dummy nonzero
+sentinel) in `vms_pty_start()`, overwritten with the real `SYS$CREPRC` pid once
+`vms_pty_spawn_dcl()` actually runs. Confirmed fixed: the full `Username:` -> `Password:`
+dialog now completes over a real SSH connection.
+
+**Two of this session's own process mistakes, worth recording so they're not repeated:**
+- Rebuilding via `BUILD_SERVER ONE <file>` needs the *absolute* VMS path
+  (`DUA1:[DB.SRC]COMMON-CHANNEL.C`), not a bare filename - `compile_one`'s
+  `f$parse(f,,,"DEVICE")`/`"DIRECTORY"` resolves relative to whatever the *current*
+  default directory happens to be, which silently compiles (or fails to find) the wrong
+  copy otherwise.
+- `vms/stage.sh` only stages the crypto/Phase 2 pieces - editing anything under `src/`
+  (like `common-channel.c`) also needs `vms/stage_server.sh` run before `upload.sh`, or
+  the upload silently re-sends the *old* copy with no error at all. Lost real time to
+  this twice in a row before checking the uploaded file's content directly
+  (`SEARCH DUA1:[DB.SRC]COMMON-CHANNEL.C <marker-string>`) to confirm it actually arrived.
+
+**Still open, actively being debugged:** with the above fixed, the dialog now reaches
+`vms_authenticate()` for real - and it rejects `TESTSSH`'s actual, known-correct password
+(`"%LOGIN-F-INVPWD, user authorization failure"`) every time. This is a bug in the
+lookup/hash/compare logic itself (`SYS$GETUAI` item fetch, or the `SYS$HASH_PASSWORD`
+call's arguments, or the comparison), not in anything described above as fixed. Prime
+suspects not yet checked: whether the two separate `SYS$GETUAI` calls (one item-list
+array didn't have room for every quota) are actually both succeeding; whether `UAI$_PWD`
+and the `SYS$HASH_PASSWORD` output are being compared in a way that's sensitive to
+uninitialized padding/alignment in the two `unsigned long[2]` buffers; and whether the
+username descriptor passed to `SYS$HASH_PASSWORD` needs to be upcased first (VMS
+usernames are case-folded to uppercase in `SYSUAF` - `PURDY_S` folds the username into
+the hash, so a case mismatch there would silently produce a different hash even with
+the exact right password).
+
+### Still open
+
+- The `vms_authenticate()` password-rejection bug above - the actual next step.
+- Temporary `dropbear_log`+`fflush(stderr)` diagnostics are still present in
+  `vms_login_process_byte()`/`vms_pty_write_prelogin()` (`vms/vms_pty.c`) and
+  `writechannel()`/`common_recv_msg_channel_data()` (`src/common-channel.c`) - remove
+  once the auth bug above is resolved and this is working end-to-end.
+- Nothing from this section is committed yet.
+- `SYS$SCAN_INTRUSION` still isn't wired up (break-in evasion bookkeeping).
+- No `LOGIN.COM` execution, no `SET DEFAULT` to the account's real home directory, no
+  `SYS$LOGIN`/`SYS$SCRATCH` logical names - `vms_pty_spawn_dcl()` runs `DCL.EXE` with the
+  right identity/privileges/quotas but none of `LOGINOUT`'s usual environment setup.
+  Documented v1 scope limitation, not forgotten.
+- The pubkey-auth question raised mid-session: once a session is already pubkey-
+  authenticated as a specific VMS username, this port should skip the whole
+  `Username:`/`Password:` dialog and `SYS$HASH_PASSWORD` comparison entirely, going
+  straight from "trusted username" to the `SYS$GETUAI` lookup + `vms_pty_spawn_dcl()` -
+  not yet implemented, but the split in `vms_authenticate()` needed to support it
+  (lookup logic vs. the hash-comparison step) already exists as separate, separable
+  code.
