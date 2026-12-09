@@ -2751,3 +2751,96 @@ way to patch it in afterward.
   connection today.
 - Everything else already listed in sections 17-37's "Still open" that this section
   doesn't touch.
+
+## 39. Phase 3: corrected a wrong $QIO assumption; compared live against a working
+    telnet session via SDA; exhausted the characteristics theory entirely (2026-12-09)
+
+Resumed directly from section 38's "Still open" list. Two concrete new results, one of
+them a correction to something section 38 itself got wrong.
+
+**Correction: `$QIO` genuinely does work on PTD$ channels.** Section 38 concluded
+otherwise from a direct `IO$_SENSEMODE` test that returned `SS$_BADPARAM`. That test used
+`26` for `IO$_SENSEMODE` - which is wrong. Fetched a real VMS GCC `iodef.h` mirror (the
+same reliable source that gave correct `$PTDDEF`/`$DVIDEF` values earlier): the real
+values are `IO$_SETCHAR=0x1A` (26 - the value section 38 was actually calling by
+accident), `IO$_SENSEMODE=0x27` (39), `IO$_SETMODE=0x23` (35). Retested with the correct
+function code: `SYS$QIOW` with real `IO$_SENSEMODE` on a `PTD$CREATE`-returned channel
+**succeeds** (`SS$_NORMAL`, a real characteristics buffer comes back). `IO$_SETMODE`
+with the real function code also succeeds (see below). So the characteristics buffer can
+be patched after creation too, not just supplied at `PTD$CREATE` time as section 38
+assumed - this just didn't end up being the fix (next finding).
+
+**Live comparison against a WORKING telnet session via SDA.** Logged in via
+`telnet 2023` as `TESTSSH`, held the connection open right at a successful `$` prompt
+(`time.sleep()` in the test script, not closing the connection), and used
+`SPAWN/NOWAIT` on the console plus a concurrent `ANALYZE/SYSTEM` to inspect it live -
+same technique as section 38, just pointed at a *working* session this time instead of
+the hung one. Compared directly against the broken `pty_probe6.c` case:
+
+- `SHOW PROCESS/ID=<pid>/CHANNELS`: structurally identical in both cases (channel to the
+  terminal device marked `Busy`, `DCL.EXE`/`DCLTABLES.EXE` loaded as section files).
+- `SHOW DEVICE <device>/FULL`'s I/O request queue: the pending IRP's `FUNC`, `CHAN`, and
+  `STATUS` fields are **byte-for-byte identical** between the working and broken case
+  (`FUNC=C000`, `CHAN=FFC0`, `STATUS=0203`, same `"nop bufio,func,termio"` decode). This
+  conclusively rules out "`DCL` issues a different kind of read in the broken case" -
+  it's requesting the exact same thing either way.
+- `SHOW DEVICE <device>/FULL`'s top-level `Characteristics:` *did* differ, in two ways:
+  - The `DEVDEPEND`/`DEVDEPND2` words (terminal characteristics, TT_CHAR/TT2_CHAR):
+    working `180012A0`/`00001004` vs broken `180012B0`/`00001000` - a real difference in
+    bits that do exist within the terminal characteristics buffer's scope.
+  - The second `Characteristics:` line (a *device*-level characteristics word, not a
+    terminal one): working showed `rtt,noclu`, broken showed `nnm,noclu`. Looked up the
+    real `DEV$M_*` values (same `iodef.h`/`devdef.h` mirror): `DEV$M_RTT=0x4` ("Remote
+    TerminaL", matching a network-originated pty) is set on the working telnet pty and
+    clear on ours; `DEV$M_NNM=0x200` is set on ours instead. This bit lives in the UCB's
+    own device-characteristics word, not in `PTD$CREATE`'s 12-byte terminal
+    characteristics buffer at all.
+
+**Tested both differences directly, and neither is the fix:**
+- Forced the terminal characteristics to the working session's *exact* live values
+  (`0x00500042`/`0x180012A0` - matching `class`/`type`/`page_width` unchanged, but the
+  base characteristics byte that reads back as `0xB0` on this port's own pty, not the
+  `0xA0` it was created with, and the TT2 extended word `0x1004` not `0x1002`) via a
+  fresh `IO$_SETMODE` call issued right as the "Last interactive login" banner line
+  arrives (right before `DCL` would issue its own prompt). The `$QIO` itself succeeds -
+  but the stall is identical afterward: `START_READ`/`MIDDLE_READ` fire for the same
+  phantom third read, `END_READ` never fires, no prompt text ever arrives. This, plus
+  three *other* characteristics variants tried across sections 38-39 (all-zero, `TT:`'s
+  values, `FTA0:`'s values) with the SAME outcome every time, rules out terminal
+  characteristics entirely, in every form tried - it's very unlikely to be any TT_CHAR/
+  TT2_CHAR bit combination at all.
+  - Interesting side-note, not yet explained: this port's own pty's base characteristics
+    byte reads back as `0xB0` via a live `SENSEMODE` once login is under way, even though
+    it was created with `0xA0` (matching what both `TT:` and `FTA0:` report) - something
+    changes one bit mid-session (most likely `LOGINOUT`'s own `NOECHO` toggling for the
+    password prompt, though that's a guess, not confirmed). Not investigated further
+    since forcing the "right" value back didn't change the outcome anyway.
+- Tried setting `DEV$M_RTT` directly via `IO$_SETCHAR` (now that `$QIO` is confirmed to
+  work on these channels) - tried four different plausible buffer layouts (clear/set
+  longword pairs in both orders, a single replacement longword, a 3-longword layout).
+  **All four returned `SS$_BADPARAM`** - `IO$_SETCHAR` doesn't seem to work on a
+  `PTD$CREATE`-returned channel at all (unlike `SENSEMODE`/`SETMODE`, which do), at least
+  not with any of the layouts tried. Given this bit lives at the UCB/device level rather
+  than the terminal-characteristics level, it's plausible it's simply not settable from
+  an unprivileged `PTD$CREATE` caller at all, and is instead set automatically by
+  whatever privileged mechanism `TCPIP$INETACP` uses internally to create *its* ptys -
+  not something this port's public, unprivileged `PTD$CREATE`/`SYS$CREPRC` usage can
+  replicate. Not confirmed either way; just not fixable this way if true.
+
+### Still open
+
+- The underlying stall is unchanged from section 38: `DCL` issues what looks like a
+  completely normal, correctly-formed interactive read (now proven identical, not just
+  similar, to a working session's own read), but the prompt text never arrives via
+  `PTD$READ` and the read never completes. Characteristics (terminal AND device-level,
+  every variant tried) are now very thoroughly ruled out as the cause.
+- Genuinely unexplored at this point: whatever privileged/internal mechanism
+  `TCPIP$INETACP` uses to create its own ptys that isn't exposed via the public
+  `PTD$CREATE` interface this port (and xterm's `vms.c`, and `LOGGER.C`) all use. If
+  `DEV$M_RTT` really does matter and really can't be set from unprivileged code, that
+  would mean a complete, fully-interactive `DCL` session over a *user-mode-created*
+  PTD$ pty may not be achievable at all on this VMS version - as opposed to a limitation
+  in this port's own code. Not confirmed; this is this investigation's current leading
+  open question, not a conclusion.
+- Everything else already listed in section 38's "Still open" that this section doesn't
+  touch.

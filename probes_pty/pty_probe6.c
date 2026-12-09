@@ -57,6 +57,29 @@ int SYS$ASSIGN(void *devnam, unsigned short *chan, unsigned long acmode,
 int SYS$DASSGN(unsigned short chan);
 int PTD$SET_EVENT_NOTIFICATION(unsigned short chan, void *astadr,
                unsigned long astprm, unsigned long acmode, unsigned long type);
+int SYS$QIOW(unsigned long efn, unsigned short chan, unsigned long func,
+             void *iosb, void *astadr, unsigned long astprm,
+             void *p1, unsigned long p2, unsigned long p3, unsigned long p4,
+             unsigned long p5, unsigned long p6);
+
+/* PORTING.md section 38: the EARLIER "IO$_SENSEMODE=26" test (which
+ * returned SS$_BADPARAM, taken at the time as proof PTD$ channels don't
+ * answer generic $QIO at all) was wrong - 26 (0x1A) is actually
+ * IO$_SETCHAR's real value, confirmed from a real VMS GCC iodef.h
+ * mirror; real IO$_SENSEMODE is 0x27 (39), real IO$_SETMODE is 0x23
+ * (35). That earlier test called the wrong function with a
+ * SENSEMODE-shaped buffer by accident - it never actually tested
+ * whether $QIO works on a PTD$ channel at all. Retesting properly, and
+ * trying IO$_SETCHAR to set DEV$M_RTT (0x4) directly: SDA found a
+ * WORKING telnet session's pty has this device characteristic bit set
+ * (not a TT_CHAR/terminal characteristic - a UCB-level device
+ * characteristic, "nnm" on this port's own pty vs "rtt" on a working
+ * one), which can't go through PTD$CREATE's terminal characteristics
+ * buffer at all. */
+#define IO$_SENSEMODE 0x27
+#define IO$_SETMODE   0x23
+#define IO$_SETCHAR   0x1A
+#define DEV$M_RTT     0x4
 
 /* PORTING.md section 38: real $PTDDEF values, from dropbear/vms/test/PTDDEF.H
  * (0-based; an earlier 1-based guess from the I/O User's Reference
@@ -255,6 +278,27 @@ static void read_ast(unsigned long astprm)
         printf("[t=%ld] sending password\n", (long)time(0));
         padded_write(line, n);
         stage = 2;
+    } else if (stage == 2 && stristr(data, "Last interactive login")) {
+        /* PORTING.md section 38: confirmed via a fixed SENSEMODE call that
+           $QIO genuinely works on PTD$ channels (an earlier test calling
+           the wrong function code by accident wrongly concluded it
+           didn't). Force the device's characteristics to exactly match a
+           WORKING telnet session's live values (SDA-captured: low 3
+           bytes of DEVDEPEND 0xA0,0x12,0x00 - same as what we set at
+           creation - but DEVDEPND2/extended 0x1004, and note our own
+           creation-time low byte reads back as 0xB0 not 0xA0 via
+           SENSEMODE once login is under way, so something changes it
+           mid-session) right before DCL would issue its first prompt. */
+        struct iosb set_iosb;
+        unsigned long set_buf[2];
+        int set_status;
+        memset(&set_iosb, 0, sizeof(set_iosb));
+        set_buf[0] = 0x00500042;   /* class=66,type=0,page_width=80 - unchanged */
+        set_buf[1] = 0x180012A0;   /* DEVDEPEND matching TNA3's live value exactly */
+        set_status = SYS$QIOW(0, ft_chan, IO$_SETMODE, &set_iosb, 0, 0,
+                               set_buf, sizeof(set_buf), 0, 0, 0, 0);
+        printf("[t=%ld] forcing SETMODE to match working telnet pty: qio_status=%%X%08lX iosb.status=%%X%04X\n",
+               (long)time(0), (unsigned long)set_status, (unsigned)set_iosb.status);
     } else if (stage == 2 && stristr(data, "authorization failure")) {
         printf("[t=%ld] *** LOGIN FAILED - authorization failure ***\n", (long)time(0));
         stopped = 1;
@@ -401,6 +445,13 @@ int main(int argc, char **argv)
         tt_chars.tt_page_width = 80;
         tt_chars.tt_length = 24;
 
+        /* PORTING.md section 38: SDA-captured live DEVDEPND2 from a WORKING
+         * telnet session's pty (TNA3:, mid-session, right after it printed
+         * "$" successfully) was %X00001004 - not %X00001002, what FTA0:'s
+         * own GETDVI reports and what this port has been using. Testing
+         * the real, proven-working value directly, overriding FTA0:'s. */
+        tt_chars.tt_extended = 0x00001004;
+
         {
             unsigned char *rawp = (unsigned char *)&tt_chars;
             printf("sizeof(tt_chars)=%lu raw=%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X\n",
@@ -411,6 +462,51 @@ int main(int argc, char **argv)
         status = PTD$CREATE(&ft_chan, 0, &tt_chars, sizeof(tt_chars), 0, 0, 0, inadr);
         printf("PTD$CREATE status=%%X%08lX ft_chan=%u\n", (unsigned long)status, ft_chan);
         if (!(status & 1)) return 0x10000002;
+    }
+
+    {
+        struct iosb sense_iosb, setchar_iosb;
+        unsigned long sense_buf[2];
+        unsigned long setchar_buf[2];
+        int sense_status, setchar_status;
+
+        memset(&sense_iosb, 0, sizeof(sense_iosb));
+        memset(sense_buf, 0, sizeof(sense_buf));
+        sense_status = SYS$QIOW(0, ft_chan, IO$_SENSEMODE, &sense_iosb, 0, 0,
+                                 sense_buf, sizeof(sense_buf), 0, 0, 0, 0);
+        printf("SENSEMODE(real %%X27) qio_status=%%X%08lX iosb.status=%%X%04X buf=%%X%08lX,%%X%08lX\n",
+               (unsigned long)sense_status, (unsigned)sense_iosb.status,
+               sense_buf[0], sense_buf[1]);
+
+        /* Try to set DEV$M_RTT. IO$_SETCHAR's P1/P2 buffer format isn't
+           confirmed - trying a few plausible layouts, each a fresh QIO,
+           since a wrong guess just fails cleanly with SS$_BADPARAM. */
+        setchar_buf[0] = 0; setchar_buf[1] = DEV$M_RTT;
+        setchar_status = SYS$QIOW(0, ft_chan, IO$_SETCHAR, &setchar_iosb, 0, 0,
+                                   setchar_buf, sizeof(setchar_buf), 0, 0, 0, 0);
+        printf("SETCHAR try1 (clear,set pair) qio_status=%%X%08lX iosb.status=%%X%04X\n",
+               (unsigned long)setchar_status, (unsigned)setchar_iosb.status);
+
+        setchar_buf[0] = DEV$M_RTT; setchar_buf[1] = 0;
+        setchar_status = SYS$QIOW(0, ft_chan, IO$_SETCHAR, &setchar_iosb, 0, 0,
+                                   setchar_buf, sizeof(setchar_buf), 0, 0, 0, 0);
+        printf("SETCHAR try2 (set,clear pair) qio_status=%%X%08lX iosb.status=%%X%04X\n",
+               (unsigned long)setchar_status, (unsigned)setchar_iosb.status);
+
+        setchar_buf[0] = DEV$M_RTT;
+        setchar_status = SYS$QIOW(0, ft_chan, IO$_SETCHAR, &setchar_iosb, 0, 0,
+                                   setchar_buf, 4, 0, 0, 0, 0);
+        printf("SETCHAR try3 (single longword) qio_status=%%X%08lX iosb.status=%%X%04X\n",
+               (unsigned long)setchar_status, (unsigned)setchar_iosb.status);
+
+        {
+            unsigned long three_buf[3];
+            three_buf[0] = 0; three_buf[1] = DEV$M_RTT; three_buf[2] = 0;
+            setchar_status = SYS$QIOW(0, ft_chan, IO$_SETCHAR, &setchar_iosb, 0, 0,
+                                       three_buf, sizeof(three_buf), 0, 0, 0, 0);
+            printf("SETCHAR try4 (3 longwords, RTT in 2nd) qio_status=%%X%08lX iosb.status=%%X%04X\n",
+                   (unsigned long)setchar_status, (unsigned)setchar_iosb.status);
+        }
     }
 
     {
