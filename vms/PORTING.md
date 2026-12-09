@@ -2844,3 +2844,97 @@ the hung one. Compared directly against the broken `pty_probe6.c` case:
   open question, not a conclusion.
 - Everything else already listed in section 38's "Still open" that this section doesn't
   touch.
+
+## 40. Phase 3: BREAKTHROUGH - root-caused the stall to `PRC$M_INTER`, using DEC's own
+    `LOGGER.EXE` as a real-world control (2026-12-09)
+
+The user asked directly: build and run DEC's own example code (or other public source
+using this VMS version) to tell whether this is unique to this port, or a property of
+this VMS/SIMH platform. This settled it decisively - and led straight to the actual root
+cause.
+
+**Ran DEC's own pre-built `SYS$COMMON:[SYSHLP.EXAMPLES]LOGGER.EXE` directly** (no
+build needed - it ships compiled). `LOGGER.C`'s own design turned out to use
+`LIB$SPAWN` (not `SYS$CREPRC` directly) to create a **non-detached subprocess** running
+plain `DCL` - no `LOGINOUT`, no fresh authentication, since a `SPAWN`ed subprocess
+inherits the parent's login. Running it interactively: `SHOW TIME`, `SHOW SYSTEM`, and
+`LOGOUT` all worked completely normally - prompts, output, and the `$` prompt itself all
+flowed through the bare PTD$ pty perfectly. **This proves PTD$ pseudo-terminals on this
+VMS/SIMH platform can host a fully interactive DCL session - the platform itself is
+not the problem.**
+
+That narrowed the question to: what's different between `LIB$SPAWN`'s approach and this
+port's `SYS$CREPRC(PRC$M_DETACH | PRC$M_INTER, LOGINOUT.EXE)`? Tested each variable in
+isolation using `pty_probe6.c`:
+
+1. **Dropped `PRC$M_DETACH` (kept `PRC$M_INTER`, kept `LOGINOUT.EXE`)**: made things
+   *worse* - failed immediately, at the very first (`Username:`) read, not just the
+   final `$` one. Confirms `PRC$M_DETACH` is genuinely required for `LOGINOUT` to work
+   at all (expected - interactive logins are normally detached processes) and isn't the
+   cause.
+2. **Tried running `SYS$SYSTEM:DCL.EXE` directly as the image, but kept
+   `PRC$M_INTER`**: still showed the full `Username:`/`Password:` dialog regardless of
+   `image_str` - confirms `PRC$M_INTER` forces `LOGINOUT.EXE` to run first no matter what
+   image is actually requested. (This invalidated the test as originally designed, but
+   is itself a useful, confirmed fact about `PRC$M_INTER`'s behavior.)
+3. **Dropped `PRC$M_INTER` (kept `PRC$M_DETACH`), with `DCL.EXE` as the image**: **a
+   complete, clean login and logout.** `DCL` printed `SYLOGIN.COM`'s own echoed output
+   (`$ Set NoOn`, `$ VERIFY = ...` - `VERIFY` is on for this login mode, something a
+   normal interactive login doesn't show), then its own genuine, short, trailing `$ `
+   prompt - the *exact* kind of 5-byte chunk that stalled forever in every single
+   `PRC$M_INTER`-flagged test across sections 37-39. This time, responding to it with
+   `LOGOUT` worked immediately: `END_READ` fired, `"LOGOUT"` echoed back, `"SYSTEM job
+   terminated..."`, and full accounting information (buffered/direct I/O counts, page
+   faults, CPU/elapsed time) printed cleanly. **The first complete login+logout of this
+   entire investigation.**
+   - (An earlier attempt at this same test produced a false "success" - the naive
+     `stristr(data, "$")` prompt-detection matched on `SYLOGIN.COM`'s own echoed `"$ Set
+     NoOn"` line and sent `LOGOUT` prematurely, mid-`SYLOGIN`. Fixed by requiring a
+     short, trailing `"...$ "` specifically, not merely a chunk containing a dollar
+     sign, before recognizing it as a real idle prompt.)
+4. **Dropped `PRC$M_INTER`, with `LOGINOUT.EXE` as the image** (to see if real
+   authentication could be preserved this way): **`LOGINOUT` no longer prompts for
+   `Username:`/`Password:` at all** - it falls straight through to `DCL`/`SYLOGIN.COM`
+   with no authentication dialog, and that `$` prompt arrives fine (consistent with
+   #3). So `PRC$M_INTER` is also what makes `LOGINOUT` show the interactive
+   authentication dialog in the first place - it isn't *only* the thing that breaks `$`
+   delivery, it's also required for the actual login check this port needs.
+5. **Tried `PRC$M_NETWRK` (0x80, found in `GNU_CC:[000000.INCLUDE.VMS]PRCDEF.H` -
+   the flag network-originated logins like `TELNET`/`FTP` plausibly use) in place of
+   `PRC$M_INTER`**: produced no output at all, not even the welcome banner - this flag
+   evidently needs additional setup (a network connection info block, specific logical
+   names, or similar) that a bare `SYS$CREPRC` call doesn't provide. Not pursued further
+   without understanding what that setup is.
+
+**Conclusion: `PRC$M_INTER` is the confirmed root cause of the entire investigation's
+stall (sections 35-39's unresolved symptom) - and it's also the only flag found so far
+that makes `LOGINOUT` show the `Username:`/`Password:` dialog this port needs.** These
+two facts are in direct tension: this port cannot currently get a real, interactive
+credential check *and* a working post-login `$` prompt from the same `SYS$CREPRC` call.
+Telnet/FTP sessions get both (confirmed throughout this investigation they work fully),
+so whatever `TCPIP$INETACP` does internally to create *its* login processes must thread
+this needle somehow - likely via a privileged mechanism, a different flag this port
+hasn't found/tried yet, or additional setup (a connection info block, specific device
+characteristics established *before* process creation, or similar) this port's minimal,
+unprivileged `SYS$CREPRC` call doesn't replicate.
+
+### Still open - and a real design decision ahead
+
+- The literal next technical question: is there a `SYS$CREPRC` flag/setup combination
+  that gets a real interactive login dialog *and* a working `$` afterward? Not yet
+  found. `PRC$M_NETWRK` alone didn't work as a drop-in replacement for `PRC$M_INTER`
+  (produced no output at all) but wasn't investigated deeply - it may need additional,
+  undiscovered setup to function at all.
+- **A real architectural option, not yet discussed with the user**: since a `$`-prompt-
+  producing login *is* achievable without `PRC$M_INTER` (section 40 point 3, proven), one
+  path forward is to stop relying on `LOGINOUT.EXE`'s own interactive dialog entirely -
+  validate the SSH-supplied username/password this port's own code (via whatever
+  documented, callable VMS authentication mechanism exists for this - needs research,
+  not yet identified), then spawn `DCL.EXE` (or `LOGINOUT.EXE` without `PRC$M_INTER`)
+  directly for the now-independently-authenticated user. This is a genuine change to how
+  this port authenticates users, not a small fix - deliberately not implemented without
+  discussing it with the user first.
+- Everything else already listed in section 39's "Still open" that this section doesn't
+  touch (the `DEV$M_RTT`/characteristics findings may or may not still be relevant once
+  the `PRC$M_INTER` question is resolved - not re-tested in combination with this
+  section's findings yet).

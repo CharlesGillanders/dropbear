@@ -259,17 +259,16 @@ static void read_ast(unsigned long astprm)
     if (stage == 0 && stristr(data, "Username:")) {
         char line[128];
         int n;
-        /* Test: send username AND password back-to-back, immediately, as
-           ONE write - not waiting for "Password:" to become visible at
-           all. If the password field's own read resolves near-instantly
-           (checking "is anything already buffered" rather than blocking),
-           having the password already sitting in the type-ahead buffer
-           before that read is even issued should let it see it. */
-        sprintf(line, "%s\r%s\r", g_username, g_password);
+        /* PORTING.md section 40: now testing the REALISTIC flow (separate
+           username then password, like a real SSH client would send,
+           each only after seeing its own prompt) now that PRC$M_INTER
+           has been identified as the actual cause of the DCL stall -
+           Bug A's pre-staging workaround may no longer be needed at all. */
+        sprintf(line, "%s\r", g_username);
         n = (int)strlen(line);
-        printf("[t=%ld] sending username+password together\n", (long)time(0));
+        printf("[t=%ld] sending username\n", (long)time(0));
         padded_write(line, n);
-        stage = 2;
+        stage = 1;
     } else if (stage == 1 && stristr(data, "Password:")) {
         char line[80];
         int n;
@@ -302,7 +301,13 @@ static void read_ast(unsigned long astprm)
     } else if (stage == 2 && stristr(data, "authorization failure")) {
         printf("[t=%ld] *** LOGIN FAILED - authorization failure ***\n", (long)time(0));
         stopped = 1;
-    } else if (stage == 2 && stristr(data, "$")) {
+    } else if (stage == 2 && datalen >= 2 && datalen <= 6 &&
+               data[datalen - 1] == ' ' && data[datalen - 2] == '$') {
+        /* PORTING.md section 40: SYLOGIN.COM echoes its own commands
+           (e.g. "$ Set NoOn") when VERIFY is on for this context - a
+           naive stristr(data,"$") false-matched on that. Require a
+           short, trailing "$ " specifically (a real idle prompt chunk),
+           not any chunk merely containing a dollar sign. */
         printf("[t=%ld] *** LOGIN SUCCEEDED - got DCL prompt - sending LOGOUT ***\n", (long)time(0));
         padded_write("LOGOUT\r", 7);
         stage = 3;
@@ -363,6 +368,15 @@ int main(int argc, char **argv)
     struct getdvi_item item_list[2];
     unsigned long pid;
     struct dsc$descriptor_s image_dsc, io_dsc, procnam_dsc;
+    /* PORTING.md section 40: BREAKTHROUGH - running DCL.EXE directly with
+     * PRC$M_DETACH but NOT PRC$M_INTER completed a full login+logout
+     * cleanly (the "$" prompt and everything after it arrived fine,
+     * unlike every PRC$M_INTER-flagged run all investigation). Now
+     * testing LOGINOUT.EXE (for real authentication) WITHOUT
+     * PRC$M_INTER, to see if it's PRC$M_INTER itself causing this,
+     * independent of which image runs first (PRC$M_INTER was separately
+     * confirmed to force LOGINOUT regardless of image_str, so this is
+     * the first real test of LOGINOUT without it). */
     static char image_str[] = "SYS$SYSTEM:LOGINOUT.EXE";
     static char procnam_str[] = "VAXSSH06";
     int selfpipe_read_fd;
@@ -556,8 +570,16 @@ int main(int argc, char **argv)
     procnam_dsc.dsc$b_dtype = DSC$K_DTYPE_T; procnam_dsc.dsc$b_class = DSC$K_CLASS_S;
     procnam_dsc.dsc$a_pointer = procnam_str;
 
+    /* PORTING.md section 39/40: DEC's own LOGGER.EXE, run directly on this
+     * system, proved a bare PTD$ pty CAN host a fully interactive DCL
+     * session (ran SHOW TIME, SHOW SYSTEM, LOGOUT - all printed correctly,
+     * $ prompt included) - but LOGGER uses LIB$SPAWN, which creates a
+     * NON-detached subprocess, not PRC$M_DETACH. Testing whether dropping
+     * PRC$M_DETACH (keeping everything else, including running
+     * LOGINOUT.EXE for the real authentication this port actually needs)
+     * is the real difference. */
     status = SYS$CREPRC(&pid, &image_dsc, &io_dsc, &io_dsc, &io_dsc, 0, 0,
-                         &procnam_dsc, 0, 0, 0, PRC$M_DETACH | PRC$M_INTER);
+                         &procnam_dsc, 0, 0, 0, PRC$M_DETACH | PRC$M_NETWRK);
     printf("SYS$CREPRC status=%%X%08lX pid=%%X%08lX\n", (unsigned long)status, pid);
     if (!(status & 1)) { PTD$DELETE(ft_chan); return 0x10000002; }
 
