@@ -2938,3 +2938,105 @@ unprivileged `SYS$CREPRC` call doesn't replicate.
   touch (the `DEV$M_RTT`/characteristics findings may or may not still be relevant once
   the `PRC$M_INTER` question is resolved - not re-tested in combination with this
   section's findings yet).
+
+## 41. Phase 3: researched the real design question from section 40 - a working, but
+    not yet complete, path identified (2026-12-09)
+
+User asked to research the options for section 40's open design question (authenticate
+independently of `LOGINOUT`'s own dialog) before building anything. Findings:
+
+**`$ACM`/`$ACMW` (VMS's modern, documented "Authentication and Credential Management"
+service, which `LOGINOUT` itself uses internally on current VSI-maintained OpenVMS) does
+not exist on VAX.** Confirmed empirically, not just from reading docs whose headers only
+mention Alpha/Itanium/x86-64: a minimal C program calling `SYS$ACM` failed to link on
+this exact system with `%LINK-W-NUDFSYMS, 1 undefined symbol: SYS$ACM`. This path is a
+dead end for this project - ACME was never backported to VAX.
+
+**The older, VAX-era equivalent - `SYS$GETUAI` + `SYS$HASH_PASSWORD` +
+`SYS$SCAN_INTRUSION` - does exist and links cleanly on this VAX**, confirmed the same
+way (a 4-function link test succeeded with zero undefined symbols). This is a
+real, documented, VAX-compatible technique (an HPE "Ask the Wizard" answer confirms
+this is exactly how to "emulate the process LOGINOUT uses for authenticating a user");
+found a complete, attributed worked example (comp.os.vms, Carl J. Lydick, 1996, via the
+OpenVMS Programming FAQ section 3.8) and the official VMS 7.2-era System Services
+Reference Manual pages for both services, confirming the exact calling sequence:
+
+- `SYS$GETUAI(efn, &context, &username_desc, itemlist, iosb, astadr, astprm)` - item
+  list is the same 4-field layout (buflen word, item code word, buffer address
+  longword, return-length address longword) already used elsewhere in this port
+  (`struct getdvi_item`). Relevant item codes: `UAI$_SALT` (word), `UAI$_ENCRYPT` (byte,
+  the hash algorithm - `UAI$C_PURDY_S` is current since VMS 5.4), `UAI$_PWD` (quadword,
+  the stored hash). **Requires `BYPASS` or `SYSPRV` to look up any account other than
+  the caller's own** - not a new requirement for this port, which already needs
+  privilege for other things (pty/process creation).
+- `SYS$HASH_PASSWORD(&password_desc, alg, salt, &username_desc, &hash)` - hashes the
+  plaintext password the same way the stored one was hashed (the username is folded
+  into the hash itself for `PURDY_S`, so it must match exactly). Compare the 8-byte
+  result against `UAI$_PWD`'s value for a match.
+- `SYS$SCAN_INTRUSION` - not yet looked into further this session (de-prioritized once
+  the bigger surprise below turned up) - needed to properly record/check break-in
+  evasion the way `LOGINOUT` does, so a failed SSH login attempt still counts toward
+  `LGI_BRK_LIM` etc.
+
+**While testing this path's natural next step, found something unexpected: xterm's
+`vms.c` flag combination (`PRC$M_INTER | PRC$M_NOPASSWORD | PRC$M_DETACH`, present in
+its source since section 38 but never actually tried) produces a complete,
+immediate login+logout with `LOGINOUT.EXE`, keeping `PRC$M_INTER`.** No `Username:`/
+`Password:` prompt appears at all - `LOGINOUT` skips straight to `DCL`'s `$` prompt,
+which arrives and works perfectly (tested: `SHOW USERS`, `LOGOUT`, full `"...logged
+out at..."` confirmation, no stall). This looked like it might sidestep the whole
+`SYS$GETUAI`/`$HASH_PASSWORD` plan entirely - supply the already-validated UIC to
+`SYS$CREPRC` and let `LOGINOUT` do the rest.
+
+**It doesn't, quite: `PRC$M_NOPASSWORD` ignores `SYS$CREPRC`'s own `uic` argument
+entirely.** Tested explicitly: passed `TESTSSH`'s real UIC (`0x00C00001`, from
+`[000300,000001]`) as the `uic` argument - `SHOW USERS` and the final `"...logged out
+at..."` message both still showed `SYSTEM` (the *creating* process's own identity), not
+`TESTSSH`. This matches the documented behavior of detached-process username
+inheritance (confirmed earlier via an HPE forum thread: a detached process's username
+comes from its creator's `JIB$T_USERNAME`, overridable only by a sufficiently
+privileged process actively changing it) - `PRC$M_NOPASSWORD` isn't "trust this UIC I
+give you," it's "don't bother checking anything, just inherit the creator's identity."
+Not useful on its own for impersonating an arbitrary SSH-authenticated user.
+
+### Recommendation - a real design decision for the user
+
+Putting both findings together, the actually-complete, correct architecture looks like
+this (nothing below is implemented yet):
+
+1. On receiving SSH credentials, validate them this port's own way:
+   `SYS$GETUAI` (salt, algorithm, stored hash, and - needed for the next step -
+   the account's UIC, authorized privileges, quotas, default device/directory,
+   `LGICMD`) + `SYS$HASH_PASSWORD` + a hash comparison, plus `SYS$SCAN_INTRUSION` for
+   break-in evasion bookkeeping.
+2. **Run `DCL.EXE` directly** (not `LOGINOUT.EXE` at all - section 40 already proved
+   this works cleanly over `PTD$`, no flag combination tried with `LOGINOUT.EXE`
+   itself gets a working `$` *and* keeps real per-account identity), via `SYS$CREPRC`
+   with the account's *real* UIC, privilege mask, and quota list - supplied directly
+   from the `$GETUAI` results, not inherited from the creator and not looked up by
+   `LOGINOUT` internally.
+3. Replicate what `LOGINOUT` would otherwise have done: define `SYS$LOGIN`/
+   `SYS$LOGIN_DEVICE`/`SYS$SCRATCH`, run the account's `LOGIN.COM` if present, check
+   account expiration/`DISUSER`/time-of-day restrictions before step 2 (since skipping
+   `LOGINOUT` means nothing else checks these), and update last-login time via
+   `SYS$SETUAI` on success.
+
+This is a genuine, non-trivial reimplementation of a meaningful slice of `LOGINOUT`'s
+own logic - a real architectural change to how this port authenticates users, not a
+small fix. It is well-trodden ground (this is, in essence, what `LOGINOUT.EXE` and
+`TCPIP$INETACP`'s own internal login path both do, just assembled from public,
+documented building blocks instead of DEC-internal ones) and every individual piece
+has now been confirmed to exist and link on this exact VAX - but it has not been
+attempted yet, deliberately, pending the user's go-ahead given the scope.
+
+### Still open
+
+- `SYS$SCAN_INTRUSION`'s exact calling sequence - not yet researched in detail.
+- The exact `$GETUAI` item codes needed for privilege mask and quota list construction
+  (have UIC/salt/algorithm/hash confirmed; privilege/quota items not yet looked up).
+- Whether `LOGIN.COM` execution, restriction checking, and `SYS$SETUAI` bookkeeping are
+  better done by this port's own code before `SYS$CREPRC`, or by chaining through a
+  small intermediate detached image that does the setup then activates `DCL.EXE` -
+  not decided.
+- Everything else already listed in section 40's "Still open" that this section
+  doesn't touch.

@@ -151,7 +151,9 @@ static int selfpipe_write_fd = -1;
    use real select()-driven pacing between stages, same as pty_probe4/5. */
 static char g_username[32];
 static char g_password[64];
-static int stage = 0; /* 0=wait for Username:, 1=sent user, wait Password:,
+/* PORTING.md section 41: PRC$M_NOPASSWORD skips Username:/Password:
+   entirely - start straight at stage 2 to watch for "$" directly. */
+static int stage = 2; /* 0=wait for Username:, 1=sent user, wait Password:,
                           2=sent pass, wait $/failure, 3=logged in, sent LOGOUT */
 
 static void noop_event_ast(unsigned long astprm)
@@ -308,7 +310,12 @@ static void read_ast(unsigned long astprm)
            naive stristr(data,"$") false-matched on that. Require a
            short, trailing "$ " specifically (a real idle prompt chunk),
            not any chunk merely containing a dollar sign. */
-        printf("[t=%ld] *** LOGIN SUCCEEDED - got DCL prompt - sending LOGOUT ***\n", (long)time(0));
+        printf("[t=%ld] *** LOGIN SUCCEEDED - got DCL prompt - checking identity ***\n", (long)time(0));
+        padded_write("SHOW USERS\r", 11);
+        stage = 4;
+    } else if (stage == 4 && datalen >= 2 && datalen <= 6 &&
+               data[datalen - 1] == ' ' && data[datalen - 2] == '$') {
+        printf("[t=%ld] *** sending LOGOUT ***\n", (long)time(0));
         padded_write("LOGOUT\r", 7);
         stage = 3;
     } else if (stage == 3 && stristr(data, "logged out")) {
@@ -368,15 +375,18 @@ int main(int argc, char **argv)
     struct getdvi_item item_list[2];
     unsigned long pid;
     struct dsc$descriptor_s image_dsc, io_dsc, procnam_dsc;
-    /* PORTING.md section 40: BREAKTHROUGH - running DCL.EXE directly with
-     * PRC$M_DETACH but NOT PRC$M_INTER completed a full login+logout
-     * cleanly (the "$" prompt and everything after it arrived fine,
-     * unlike every PRC$M_INTER-flagged run all investigation). Now
-     * testing LOGINOUT.EXE (for real authentication) WITHOUT
-     * PRC$M_INTER, to see if it's PRC$M_INTER itself causing this,
-     * independent of which image runs first (PRC$M_INTER was separately
-     * confirmed to force LOGINOUT regardless of image_str, so this is
-     * the first real test of LOGINOUT without it). */
+    /* PORTING.md section 41: testing xterm's vms.c exact flag combination
+     * (PRC$M_INTER | PRC$M_NOPASSWORD | PRC$M_DETACH) - found in its
+     * source back in section 38 but never actually tried. The theory:
+     * PRC$M_NOPASSWORD tells LOGINOUT to skip the interactive
+     * Username:/Password: prompted-read dialog entirely (the caller is
+     * expected to have validated credentials some other way - e.g. via
+     * SYS$GETUAI+SYS$HASH_PASSWORD, confirmed linkable on this VAX),
+     * while still doing everything else LOGINOUT normally does (UIC,
+     * quotas, LOGIN.COM, accounting). If the PRC$M_INTER-induced stall is
+     * specifically tied to that prompted-read mechanism (as section 38's
+     * PTD$C_MIDDLE_READ findings suggest), skipping it entirely might
+     * avoid the stall while still running the real LOGINOUT image. */
     static char image_str[] = "SYS$SYSTEM:LOGINOUT.EXE";
     static char procnam_str[] = "VAXSSH06";
     int selfpipe_read_fd;
@@ -578,8 +588,15 @@ int main(int argc, char **argv)
      * PRC$M_DETACH (keeping everything else, including running
      * LOGINOUT.EXE for the real authentication this port actually needs)
      * is the real difference. */
+    /* PORTING.md section 41: TESTSSH's real UIC is [000300,000001] (shown
+       by AUTHORIZE) - group 0300 octal = 0xC0, member 1 -> 0x00C00001.
+       PRC$M_NOPASSWORD inherits the caller's own UIC (SYSTEM) unless we
+       supply one explicitly - testing whether supplying the target
+       user's real UIC here makes LOGINOUT pick up their actual account
+       environment (home directory, quotas) despite skipping the
+       interactive dialog. */
     status = SYS$CREPRC(&pid, &image_dsc, &io_dsc, &io_dsc, &io_dsc, 0, 0,
-                         &procnam_dsc, 0, 0, 0, PRC$M_DETACH | PRC$M_NETWRK);
+                         &procnam_dsc, 0x00C00001, 0, 0, PRC$M_DETACH | PRC$M_INTER | PRC$M_NOPASSWORD);
     printf("SYS$CREPRC status=%%X%08lX pid=%%X%08lX\n", (unsigned long)status, pid);
     if (!(status & 1)) { PTD$DELETE(ft_chan); return 0x10000002; }
 
