@@ -5765,3 +5765,95 @@ section did anything to fix.
   earlier, interrupted test collided with a fresh connection's own first spawn attempt.
   Worth a real fix eventually (e.g. seeding the counter from the process's own PID), not
   attempted here.
+
+## 72. A real, installable PCSI kit built and verified end to end (2026-12-13)
+
+Charles asked how VMS normally handles binary distribution, then to build a PCSI
+(PolyCenter Software Installation) kit for this port - the modern VMS equivalent of an
+RPM/deb, available since VMS 7.0, confirmed present and working on this VAX (`PRODUCT
+LIST` is a recognized DCL verb). New `vms/kit/` directory:
+
+- `DROPBEAR.PCSI$DESC` - the product description file (PDL). PDL structure, confirmed
+  against the real HP OpenVMS PCSI Developer's Guide rather than guessed: a single
+  `product <producer> <base> <product> <version> <kit-type> ;` ... `end product ;`
+  block, no separate `software`/`end software` block for the product's own files (that
+  keyword is for declaring a *dependency* on some other installed product, not used
+  here). `directory [OBJ]`/`[VMS]`/`[ETC]` statements plus `file [OBJ]DROPBEAR.EXE
+  protection execute ;`-style entries, all paths relative to `PCSI$DESTINATION` (chosen
+  at install time via `/DESTINATION`), and a single `execute postinstall "@PCSI$DESTINATION:
+  [ETC]DROPBEAR_POSTINSTALL.COM" ;` hook.
+- `DROPBEAR_POSTINSTALL.COM` - prints first-run setup instructions; deliberately does
+  **not** generate the entropy seed file itself. `vms/vms_random.c`'s own header comment
+  is explicit that `DROPBEAR_SEED.DAT` needs real, host-sourced entropy before the server
+  is ever exposed to a network (sections 12/18), not VMS-only jitter - quietly
+  auto-generating a weaker seed here just to make the postinstall "self-contained" would
+  undercut that design decision exactly the way CLAUDE.md's security-honesty rule warns
+  against. The script resolves `F$TRNLNM("PCSI$DESTINATION")` at install time and prints
+  the real resolved path, not the logical name literally (which wouldn't persist past the
+  install).
+- `BUILD_KIT.COM` - copies the already-built, already-proven files (`DUA1:[DB.OBJ]
+  DROPBEAR.EXE`, `DUA1:[DB.VMS]VMS_DETACH_LAUNCH.EXE`, the two `[DB.ETC]` COM procedures)
+  flat into a material directory and runs `PRODUCT PACKAGE`. Written for repeatability;
+  the individual commands were verified interactively this session, but the COM file
+  itself (including its "answer the confirmation prompt via the procedure's own
+  SYS$INPUT" trick) has not been run as a batch procedure yet - worth a real test before
+  trusting it blindly next time.
+
+**One real, non-obvious PCSI mechanic found by testing, not by reading the manual:**
+`/MATERIAL` must be a **flat** directory - file names matching exactly what's in the
+`file` statements of the PDF, with no subdirectory structure mirroring the PDF's
+destination-side `[OBJ]`/`[VMS]`/`[ETC]` layout. A first attempt mirrored the destination
+structure in the material tree and got a wall of real `%PCSI-E-OPENIN`/`-RMS-E-FNF`
+errors - flattening the material tree (the destination-side directory structure is
+created separately, from the PDF's own `directory` statements, entirely unrelated to how
+the source material happens to be laid out) fixed it immediately.
+
+**Verified end to end on the real VAX, the full lifecycle, not just a build:**
+`PRODUCT PACKAGE` produced a real kit file (`CGILLANDERS-VAXVMS-DROPBEAR-V0100--1.PCSI`,
+352 blocks). Per the project's standing "VAX filesystem is a disposable sandbox" rule,
+tested for real against the live destination (`/DESTINATION=DUA1:[DB]`, the listener's
+own actual, already-proven path) rather than a throwaway location: stopped the running
+listener, ran `PRODUCT INSTALL`, confirmed via direct `DIRECTORY` that all four files
+landed correctly, ran `PRODUCT REMOVE` and confirmed via `DIRECTORY` that they were
+cleanly gone again (and that unrelated files already in `[DB.ETC]` - specifically
+`DROPBEAR_SEED.DAT` - were left completely untouched, since PCSI only touches files it
+owns), then reinstalled and relaunched the listener from the reinstalled files and ran a
+real `SHOW TIME` over a real SSH connection (the section 71 exec path) - correct output,
+clean exit 0, identical to every pre-packaging test.
+
+**One real, outstanding PCSI quirk, documented rather than chased down:** `PRODUCT LIST`
+(bare, and with `/FULL`) reports `%PCSIUI-I-NOMATCH` for this product even immediately
+after a successful install - but `PRODUCT SHOW HISTORY` correctly shows the Install/Remove
+entries, and, more importantly, `PRODUCT REMOVE DROPBEAR` **does** correctly find and
+select the product ("The following product has been selected"), so the actual
+install/remove tracking PCSI needs to do its job is demonstrably intact; only the `LIST`
+query's own matching against a bare product name seems to miss it on this VMS 7.3 PCSI
+build. Not pursued further - doesn't block install, upgrade-by-reinstall, or removal,
+the three operations that actually matter for "deployable package."
+
+**Known, accepted limitation, inherited from the rest of the port, not new here:** this
+kit is **not destination-portable**. `RSA_PRIV_FILENAME` (`vms/localoptions.h`) and the
+`DBRANDOM_SEED` logical's target (`DROPBEAR_STARTUP.COM`) are compiled/written in as
+absolute `DUA1:[DB.ETC]` paths, so installing to any `/DESTINATION` other than `DUA1:[DB]`
+would produce a kit that installs cleanly but runs a server looking for its host key and
+seed file in the wrong place. Making the port itself destination-independent (e.g. runtime
+path derivation via `F$ENVIRONMENT("PROCEDURE")`-equivalent logic, or an install-time
+logical name) is a real, separate piece of work, not attempted here - this kit packages
+the existing, proven, fixed-path deployment exactly as it already was, which is what
+"build a deployable package" asked for.
+
+**Files changed:**
+- `vms/kit/DROPBEAR.PCSI$DESC`, `vms/kit/DROPBEAR_POSTINSTALL.COM`,
+  `vms/kit/BUILD_KIT.COM` (all new).
+
+### Still open
+
+- `BUILD_KIT.COM` itself not yet run as an actual batch procedure (only its constituent
+  commands, run interactively).
+- The `PRODUCT LIST` matching quirk above.
+- Destination-portability, as described above - a bigger, separate task.
+- No IVP (installation verification procedure) is wired in - PCSI's `execute test`
+  mechanism (section 71's research found the syntax: `execute test
+  "@PCSI$DESTINATION:[SYSTEST]X_IVP.COM" ;`) could run a real smoke test (e.g. `dropbear
+  -i -V` or similar) automatically right after install; not done here to keep this kit's
+  first pass minimal and reviewable.

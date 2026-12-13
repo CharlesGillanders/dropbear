@@ -1,0 +1,28 @@
+-- DROPBEAR.PCSI$DESC - PCSI product description file for the OpenVMS VAX
+-- Dropbear SSH port. See vms/PORTING.md section 72 for the packaging
+-- writeup and vms/kit/BUILD_KIT.COM for how this is turned into a real
+-- installable .PCSI kit file.
+--
+-- Ships only the files already proven working end to end on the real VAX
+-- (vms/PORTING.md sections 20-71): the server image, the detached-process
+-- launcher helper, the listener restart loop, and the boot-time setup
+-- procedure. Deliberately does NOT ship a host key or an entropy seed file
+-- (see DROPBEAR_POSTINSTALL.COM and vms/vms_random.c's own header comment -
+-- both must be created fresh, per installation, from real entropy, not
+-- shipped baked into a kit).
+
+product CGILLANDERS VAXVMS DROPBEAR V1.0 full ;
+
+    directory [OBJ] ;
+    directory [VMS] ;
+    directory [ETC] ;
+
+    file [OBJ]DROPBEAR.EXE protection execute ;
+    file [VMS]VMS_DETACH_LAUNCH.EXE protection execute ;
+    file [ETC]DROPBEAR_LISTEN_LOOP.COM ;
+    file [ETC]DROPBEAR_STARTUP.COM ;
+    file [ETC]DROPBEAR_POSTINSTALL.COM ;
+
+    execute postinstall "@PCSI$DESTINATION:[ETC]DROPBEAR_POSTINSTALL.COM" ;
+
+end product ;
