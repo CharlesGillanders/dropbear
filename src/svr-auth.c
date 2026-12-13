@@ -81,6 +81,24 @@ void recv_msg_userauth_request() {
 	/* for compensating failure delay */
 	gettime_wrapper(&ses.authstate.auth_starttime);
 
+#ifdef __VMS
+	/* Reset on every request, set back to 1 only by svr_auth_pubkey()'s own
+	 * full-success branch - see auth.h's struct comment. By the time
+	 * authdone becomes true (and this function stops being called at all,
+	 * via the check just below), whatever this last held is the method
+	 * that actually succeeded. */
+	ses.authstate.vms_auth_via_pubkey = 0;
+	/* Defensive mirror of the reset above - should already be NULL here
+	 * (only a successful password check sets it, which also sets authdone
+	 * and stops this function from being called again), but never leave a
+	 * secret behind on the off chance of some other path reaching here. */
+	if (ses.authstate.vms_verified_password) {
+		m_burn(ses.authstate.vms_verified_password, strlen(ses.authstate.vms_verified_password));
+		m_free(ses.authstate.vms_verified_password);
+		ses.authstate.vms_verified_password = NULL;
+	}
+#endif
+
 	/* ignore packets if auth is already done */
 	if (ses.authstate.authdone == 1) {
 		TRACE(("leave recv_msg_userauth_request: authdone already"))

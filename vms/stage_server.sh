@@ -18,7 +18,7 @@ while read -r f; do
 		vms/*) cp "$top/$f" "$st/vms/" ;;
 	esac
 done < "$top/vms/lists/dropbear_server.txt"
-cp "$top/vms/vms_pty.h" "$top/vms/vms_compat.h" "$top/vms/vms_snprintf.c" "$top/vms/build_server.com" "$st/vms/"
+cp "$top/vms/vms_pty.h" "$top/vms/vms_relay.h" "$top/vms/vms_exec.h" "$top/vms/vms_compat.h" "$top/vms/vms_snprintf.c" "$top/vms/build_server.com" "$top/vms/vms_setjib.mar" "$st/vms/"
 # BUILD_SERVER LINK reads this to know exactly which .OBJ files are the
 # server's own (DUA1:[DB.OBJ] also holds every Phase 2 crypto .OBJ, flat,
 # so a bare *.OBJ at link time would double up with CRYPTO.OPT's own list).

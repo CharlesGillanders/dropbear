@@ -37,6 +37,7 @@
 #include "netio.h"
 #ifdef __VMS
 #include "vms_pty.h"
+#include "vms_exec.h"
 #endif
 
 static void send_msg_channel_open_failure(unsigned int remotechan, int reason,
@@ -322,6 +323,18 @@ static void check_close(struct Channel *channel) {
 		/* have a server "session" and child has exited */
 		|| (channel->writefd != FD_UNINIT
 			&& channel->type->check_close && close_allowed)) {
+#ifdef __VMS
+		/* The client has no more stdin data to send - tell the spawned
+		 * LOGINOUT/DCL session to actually end, instead of sitting at a
+		 * "$" prompt forever (vms_exec_send_eof(), PORTING.md section
+		 * 70). Checking vms_exec_is_eof() first keeps this from queuing
+		 * a pointless extra LOGOUT if the process already exited on its
+		 * own (the common case for most commands) or this path runs more
+		 * than once for the same channel. */
+		if (channel->vms_exec && !vms_exec_is_eof(channel->vms_exec)) {
+			vms_exec_send_eof(channel->vms_exec);
+		}
+#endif
 		close_chan_fd(channel, channel->writefd, SHUT_WR);
 	}
 
@@ -432,6 +445,8 @@ static int writechannel_fallback(struct Channel* channel, int fd, circbuffer *cb
 	 * PTD$WRITE via vms_pty_write() instead of a real write(). */
 	if (channel->vms_pty) {
 		written = circ_len1 ? vms_pty_write(channel->vms_pty, circ_p1, circ_len1) : 0;
+	} else if (channel->vms_exec) {
+		written = circ_len1 ? vms_exec_write(channel->vms_exec, circ_p1, circ_len1) : 0;
 	} else
 #endif
 	written = write(fd, circ_p1, circ_len1);
@@ -597,6 +612,7 @@ void setchannelfds(fd_set *readfds, fd_set *writefds, int allow_reads) {
 				 * turned out to matter more), not anything in VMS/PTD$
 				 * itself. */
 				&& (!channel->vms_pty || vms_pty_write_ready(channel->vms_pty))
+				&& (!channel->vms_exec || vms_exec_write_ready(channel->vms_exec))
 #endif
 				) {
 				dropbear_fd_set(channel->writefd, writefds);
@@ -772,6 +788,8 @@ static void send_msg_channel_data(struct Channel *channel, int isextended) {
 	 * branch, in place of a real read(). */
 	if (!isextended && channel->vms_pty) {
 		len = vms_pty_read(channel->vms_pty, buf_getwriteptr(ses.writepayload, maxlen), maxlen);
+	} else if (!isextended && channel->vms_exec) {
+		len = vms_exec_read(channel->vms_exec, buf_getwriteptr(ses.writepayload, maxlen), maxlen);
 	} else
 #endif
 	len = read(fd, buf_getwriteptr(ses.writepayload, maxlen), maxlen);
@@ -797,6 +815,12 @@ static void send_msg_channel_data(struct Channel *channel, int isextended) {
 			buf_setpos(ses.writepayload, 0);
 			buf_setlen(ses.writepayload, 0);
 			TRACE(("leave send_msg_channel_data: vms_pty spurious EAGAIN, not closing"))
+			return;
+		}
+		if (channel->vms_exec && errno == EAGAIN) {
+			buf_setpos(ses.writepayload, 0);
+			buf_setlen(ses.writepayload, 0);
+			TRACE(("leave send_msg_channel_data: vms_exec spurious EAGAIN, not closing"))
 			return;
 		}
 #endif

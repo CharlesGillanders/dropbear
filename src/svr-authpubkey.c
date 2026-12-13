@@ -251,6 +251,9 @@ void svr_auth_pubkey(int valid_user) {
 					ses.authstate.pw_name,
 					signkey_name_from_type(keytype, NULL), fp,
 					svr_ses.addrstring);
+#ifdef __VMS
+			ses.authstate.vms_auth_via_pubkey = 1;
+#endif
 			send_msg_userauth_success();
 		}
 #if DROPBEAR_PLUGIN

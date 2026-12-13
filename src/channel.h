@@ -92,6 +92,11 @@ struct Channel {
 	 * send_msg_channel_data()/writechannel() in place of read()/write() on
 	 * the fd itself. See vms/vms_pty.h and PORTING.md section 17. */
 	struct VmsPty *vms_pty;
+
+	/* Same purpose as vms_pty above, for a non-pty exec/subsystem channel
+	 * (vms/vms_exec.h, PORTING.md sections 68/70) - set by
+	 * svr-chansession.c's noptycommand(). Mutually exclusive with vms_pty. */
+	struct VmsExec *vms_exec;
 #endif
 };
 

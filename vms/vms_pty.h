@@ -51,6 +51,35 @@ VmsPty *vms_pty_create(char *devname, unsigned devname_len);
  * bidir_fd = 1 - see svr-chansession.c), or -1 on failure. */
 int vms_pty_start(VmsPty *pty);
 
+/* PORTING.md section 60: for a session already authenticated via SSH
+ * pubkey (no VMS password involved anywhere) - skips vms_pty_start()'s own
+ * prelogin Username:/Password: collection entirely and spawns LOGINOUT
+ * directly under the given, already-authenticated username, with no VMS
+ * password dialog at all. Mechanism (verified end to end against TESTSSH,
+ * probes_pty/pty_probe24.c and pty_probe26.c): SYS$PERSONA_CREATE/_ASSUME
+ * switches this process's own identity to `username` first, so the
+ * following SYS$CREPRC(LOGINOUT.EXE, PRC$M_DETACH|PRC$M_NOUAF) - no
+ * PRC$M_INTER, which is what forces the interactive login dialog
+ * regardless of persona/NOUAF - inherits that identity directly; the
+ * persona is reverted/deleted again right after SYS$CREPRC returns (the
+ * child process's identity is fixed at creation time, so this process
+ * doesn't need to stay impersonated any longer than the call itself).
+ * Returns the self-pipe fd like vms_pty_start(), or -1 on failure
+ * (SYS$PERSONA_CREATE/_ASSUME or SYS$CREPRC itself failing - logged via
+ * dropbear_log either way). */
+int vms_pty_start_pubkey(VmsPty *pty, const char *username);
+
+/* PORTING.md section 65: for a session already authenticated via SSH
+ * password auth (vms_verify_password() already confirmed the credentials
+ * for real, against a disposable LOGINOUT) - skips vms_pty_start()'s own
+ * synthetic Username:/Password: prelogin collector entirely (the user
+ * already proved the password once; asking again over the pty would be
+ * the old, redundant "double login") and spawns the real session's
+ * LOGINOUT directly, pre-staged with the same credentials, exactly like
+ * vms_pty_spawn_loginout() does. Returns the self-pipe fd like
+ * vms_pty_start()/vms_pty_start_pubkey(), or -1 on failure. */
+int vms_pty_start_password(VmsPty *pty, const char *username, const char *password);
+
 /* Mimics read(2) on a nonblocking fd: copies up to len bytes of pty output
  * into buf and drains the self-pipe. Returns >0 bytes copied, 0 on EOF
  * (pty/LOGINOUT gone - treat exactly like a Unix pty master read() EOF),
@@ -82,6 +111,14 @@ int vms_pty_write(VmsPty *pty, const void *buf, unsigned len);
  * turned out to matter more. Not anything in VMS/PTD$ itself. */
 int vms_pty_write_ready(VmsPty *pty);
 
+/* Real terminal resize (PORTING.md section 67/Phase 2): IO$_SETMODE with
+ * updated width/height on the pty's own channel. width is terminal columns,
+ * height is terminal rows (note the order - matches sessionwinchange()'s
+ * own termc/termr naming, not pty_change_window_size()'s row-then-col Unix
+ * convention). Returns 0 on success, -1 on failure (logged via TRACE only -
+ * a failed resize isn't worth disconnecting over). */
+int vms_pty_set_winsize(VmsPty *pty, int width, int height);
+
 /* Tears down the pty (PTD$DELETE - also cleanly terminates the spawned
  * LOGINOUT, confirmed in sections 14-16) and closes the self-pipe sockets.
  * Safe to call once eof/error has already been observed. */
@@ -96,6 +133,20 @@ int vms_pty_is_eof(VmsPty *pty);
 /* The VMS pid SYS$CREPRC gave LOGINOUT, for logging/accounting - not a
  * Unix pid_t and nothing waits on it (see vms_pty_is_eof() above). */
 unsigned long vms_pty_pid(VmsPty *pty);
+
+/* PORTING.md section 65: verifies a single SSH password attempt by
+ * spawning a disposable LOGINOUT.EXE (the same proven mechanism as
+ * vms_pty_start(), including the Bug A credential pre-staging workaround)
+ * against username/password, watching for a genuine "$" prompt (success)
+ * vs LOGINOUT's own rejection or a timeout (failure), then tearing the
+ * process down either way - it never becomes a real session. Called from
+ * svr_auth_password() during the SSH auth phase, before any channel/pty
+ * exists for the connection; blocks the caller (acceptable - this port
+ * serves one connection at a time, NON_INETD_MODE). Returns 1 if VMS
+ * accepted the credentials, 0 otherwise (wrong password, locked account,
+ * spawn failure, or timeout - all just "no" to the SSH client, which
+ * retries normally like any other SSH server). */
+int vms_verify_password(const char *username, const char *password);
 
 #endif /* __VMS */
 #endif /* VMS_PTY_H_ */

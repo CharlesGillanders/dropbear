@@ -368,6 +368,16 @@ void session_cleanup() {
 	m_free(ses.authstate.pw_shell);
 	m_free(ses.authstate.pw_passwd);
 	m_free(ses.authstate.username);
+#ifdef __VMS
+	/* PORTING.md section 65: set on a successful password auth, consumed
+	 * (and cleared) by ptycommand()'s vms_pty_start_password() the moment a
+	 * channel opens - this only fires if a connection authenticates via
+	 * password and then never opens a channel at all before disconnecting. */
+	if (ses.authstate.vms_verified_password) {
+		m_burn(ses.authstate.vms_verified_password, strlen(ses.authstate.vms_verified_password));
+		m_free(ses.authstate.vms_verified_password);
+	}
+#endif
 #endif
 
 	cleanup_buf(&ses.session_id);
@@ -697,9 +707,10 @@ void fill_passwd(const char* username) {
 	ses.authstate.pw_dir = m_strdup(pw->pw_dir);
 	ses.authstate.pw_shell = m_strdup(pw->pw_shell);
 #ifndef __VMS
-	/* No pw_passwd (real password hash) on VMS's own struct passwd, and
-	 * password auth is disabled anyway (DROPBEAR_SVR_PASSWORD_AUTH 0,
-	 * vms/localoptions.h - the real check happens on LOGINOUT, section 17) -
+	/* No pw_passwd (real password hash) on VMS's own struct passwd - the
+	 * real password check happens via a disposable LOGINOUT.EXE spawn
+	 * (vms_verify_password(), vms/vms_pty.c, PORTING.md section 65), not
+	 * a crypt() comparison against anything cached here -
 	 * nothing on VMS ever reads ses.authstate.pw_passwd back. */
 	{
 		char *passwd_crypt = pw->pw_passwd;

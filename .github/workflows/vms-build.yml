@@ -1,0 +1,109 @@
+name: VMS port build and test
+
+# Scoped to the vms branch: nothing here applies to upstream Dropbear's own
+# default build (that's build.yml, inherited from mkj/dropbear and already
+# running on every push). This checks the things specific to this fork:
+# the cut-down algorithm profile, the two handshake speed-ups, and the
+# host-testable VMS support code (vms_snprintf.c, vms_random.c) - none of
+# which can run on a GitHub runner's VAX-free, DEC-C-free environment, but
+# whose portable logic can be built and checked with the system's own gcc.
+# See vms/PORTING.md for the full design; this does NOT build with GNU C
+# 2.7.1/gcc-vms or DEC C, and does NOT exercise the real VAX-specific code
+# paths (__VAX/__DECC) - those are only verified by hand on the emulator.
+on:
+  push:
+    branches: [vms]
+  pull_request:
+    branches: [vms]
+  workflow_dispatch:
+
+jobs:
+  vms-profile-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y openssh-client lftp
+
+      - name: Configure and build with the VMS algorithm profile
+        run: |
+          mkdir build-vms-profile
+          cp vms/localoptions.h build-vms-profile/
+          cd build-vms-profile
+          ../configure --enable-bundled-libtom --disable-zlib \
+            --disable-lastlog --disable-utmp --disable-utmpx \
+            --disable-wtmp --disable-wtmpx
+          make -j"$(nproc)" PROGRAMS="dropbear dropbearkey"
+
+      - name: Confirm the algorithm profile is exactly what vms/localoptions.h asks for
+        run: |
+          cd build-vms-profile
+          got_kex=$(./dropbear -Q kex | tr '\n' ',' )
+          got_cipher=$(./dropbear -Q cipher | tr '\n' ',')
+          got_mac=$(./dropbear -Q mac | tr '\n' ',')
+          got_sig=$(./dropbear -Q sig | tr '\n' ',')
+          echo "kex=$got_kex cipher=$got_cipher mac=$got_mac sig=$got_sig"
+          [ "$got_kex" = "diffie-hellman-group14-sha256," ]
+          [ "$got_cipher" = "aes128-ctr," ]
+          [ "$got_mac" = "hmac-sha2-256," ]
+          [ "$got_sig" = "rsa-sha2-256," ]
+
+      - name: SSH interop smoke test (stock OpenSSH client, default settings)
+        run: |
+          cd build-vms-profile
+          mkdir -p ~/.vaxsim-ci-keys && chmod 700 ~/.vaxsim-ci-keys
+          ./dropbearkey -t rsa -s 2048 -f hostkey >/dev/null
+          ssh-keygen -q -t rsa -b 2048 -N '' -f ~/.vaxsim-ci-keys/id_rsa
+          cp ~/.vaxsim-ci-keys/id_rsa.pub ~/.vaxsim-ci-keys/authorized_keys
+          ./dropbear -F -E -p 127.0.0.1:2200 -r hostkey -D ~/.vaxsim-ci-keys \
+            > server.log 2>&1 &
+          echo $! > dropbear.pid
+          for i in $(seq 1 20); do
+            nc -z 127.0.0.1 2200 2>/dev/null && break
+            sleep 0.5
+          done
+          out=$(ssh -F /dev/null -p 2200 -i ~/.vaxsim-ci-keys/id_rsa \
+            -o IdentitiesOnly=yes -o UserKnownHostsFile=/dev/null \
+            -o StrictHostKeyChecking=no -o BatchMode=yes \
+            127.0.0.1 'echo ci-login-ok')
+          kill "$(cat dropbear.pid)" 2>/dev/null || true
+          echo "$out"
+          [ "$out" = "ci-login-ok" ]
+      - name: Upload server log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vms-profile-server-log
+          path: build-vms-profile/server.log
+
+  host-testable-vms-code:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: vms_snprintf.c (vms/test/snprintf_test.c)
+        run: |
+          cd vms
+          # -D_FORTIFY_SOURCE=0: without this, glibc's <stdio.h> can provide
+          # an always-inline fortified snprintf/vsnprintf under -O1+ that
+          # shadows our renamed symbol, silently testing glibc instead of
+          # our shim. Confirmed by deliberately breaking vms_snprintf.c and
+          # checking the test still fails WITH this flag (and passes without
+          # it, which would be a false negative) before relying on this in
+          # CI. See vms/PORTING.md section 11.
+          gcc -O2 -Wall -D_FORTIFY_SOURCE=0 \
+            -Dsnprintf=vms_snprintf -Dvsnprintf=vms_vsnprintf \
+            -c vms_snprintf.c -o vms_snprintf.o
+          gcc -O2 -Wall -D_FORTIFY_SOURCE=0 \
+            -Dsnprintf=vms_snprintf -Dvsnprintf=vms_vsnprintf \
+            -o snprintf_test vms_snprintf.o test/snprintf_test.c
+          ./snprintf_test
+          ./snprintf_test | grep -q '^RESULT 0 failed$'
+
+      - name: vms_random.c (vms/test/random_test.c)
+        run: |
+          cd vms
+          gcc -O2 -Wall -I . -I test/host-stubs -o random_test test/random_test.c
+          ./random_test
+          ./random_test | grep -q '^RESULT 0 failed$'

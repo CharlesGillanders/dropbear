@@ -346,7 +346,10 @@
 #error "DROPBEAR_SVR_PAM_AUTH requires PAM headers. Perhaps ./configure --enable-pam ?"
 #endif
 
-#if DROPBEAR_SVR_PASSWORD_AUTH && !HAVE_CRYPT
+/* VMS's password check (vms_verify_password(), vms/vms_pty.c) never calls
+ * crypt() - it spawns a real LOGINOUT.EXE against SYSUAF instead, since
+ * VMS's struct passwd has no real crypt hash to compare against. */
+#if DROPBEAR_SVR_PASSWORD_AUTH && !HAVE_CRYPT && !defined(__VMS)
 	#error "DROPBEAR_SVR_PASSWORD_AUTH requires `crypt()'."
 #endif
 

@@ -51,6 +51,23 @@ $ f = "DUA1:[DB.VMS]VMS_RANDOM.C"
 $ gosub compile_one
 $ f = "DUA1:[DB.VMS]VMS_SNPRINTF.C"
 $ gosub compile_one
+$ f = "DUA1:[DB.VMS]VMS_RELAY.C"
+$ gosub compile_one
+$ f = "DUA1:[DB.VMS]VMS_EXEC.C"
+$ gosub compile_one
+$! PORTING.md section 43: vms_setjib.mar is MACRO-32, not DEC C - no
+$! compile_one (that gosub is CC-specific); assembled directly here.
+$ set default DUA1:[DB.VMS]
+$ macro VMS_SETJIB.MAR/OBJ=DUA1:[DB.OBJ]VMS_SETJIB.OBJ
+$ sev = $status .and. 7
+$ if sev .eq. 2 .or. sev .eq. 4
+$ then
+$   nfail = nfail + 1
+$   failed = failed + " VMS_SETJIB"
+$   write sys$output "%BUILD-E-FAILED, VMS_SETJIB"
+$ else
+$   nok = nok + 1
+$ endif
 $summary:
 $ set default 'olddef'
 $ write sys$output "BUILD SUMMARY: ''nok' compiled, ''nfail' failed:''failed'"
@@ -101,8 +118,15 @@ $! SYS$INPUT options stream (LINK: "OPTSYNERR" on exactly that line,
 $! regardless of /OPT vs /OPTIONS) - both .OPT files go on the LINK command
 $! line directly instead; SYS$INPUT/OPT carries only the plain
 $! shareable-image/library lines, as it already does in build_crypto.com.
+$! PORTING.md section 43: SYS.STB/SELECTIVE_SEARCH resolves VMS_SETJIB.OBJ's
+$! one external reference to SCH$GL_PCBVEC (the kernel's own PCB vector
+$! cell - confirmed by name via SDA EXAMINE, not guessed) against the
+$! system's own symbol table; it's a library-style input, so it goes with
+$! the other LINK-line items, not inside the SYS$INPUT/OPT stream.
 $ link/exe=DUA1:[DB.OBJ]DROPBEAR.EXE -
-       DUA1:[DB.OBJ]SERVER.OPT/OPT, DUA1:[DB.OBJ]CRYPTO.OPT/OPT, SYS$INPUT/OPT
+       DUA1:[DB.OBJ]SERVER.OPT/OPT, DUA1:[DB.OBJ]CRYPTO.OPT/OPT, -
+       DUA1:[DB.OBJ]VMS_SETJIB.OBJ, SYS$SYSTEM:SYS.STB/SELECTIVE_SEARCH, -
+       SYS$INPUT/OPT
 SYS$LIBRARY:PTD$SERVICES_SHR/SHARE
 GNU_CC:[000000]GCCLIB.OLB/LIBRARY
 $! Same severity reasoning as compile_one: a LINK Warning (MULPSC on a

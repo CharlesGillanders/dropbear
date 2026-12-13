@@ -148,6 +148,28 @@ struct AuthState {
 	char *pw_name;
 	char *pw_passwd;
 	struct PubKeyOptions* pubkey_options;
+#ifdef __VMS
+	/* Set (and reset) in recv_msg_userauth_request()/svr_auth_pubkey() -
+	 * PORTING.md section 60: ses.authstate.pubkey_options can't be used as
+	 * a "pubkey auth succeeded" signal on this port, since this port builds
+	 * with DROPBEAR_SVR_PUBKEY_OPTIONS 0 (vms/localoptions.h), which means
+	 * checkpubkey_line() never sets *ret_options at all - it stays NULL on
+	 * every successful pubkey auth here, not just when there's genuinely no
+	 * authorized_keys options line. vms_pty_start() (vms_pty.c) reads this
+	 * to decide whether the session can skip LOGINOUT's own VMS password
+	 * dialog entirely (the user already proved their identity via SSH
+	 * pubkey, with no VMS password involved at any point). */
+	int vms_auth_via_pubkey;
+	/* Set in svr_auth_password() on a successful password check
+	 * (vms_verify_password(), PORTING.md section 65), cleared the moment
+	 * ptycommand() consumes it to spawn the real session's LOGINOUT
+	 * (vms_pty_start_password()) - never kept around any longer than that
+	 * one use. Lets the real session skip the old synthetic Username:/
+	 * Password: dialog (vms_pty_start()) a second time for a connection
+	 * SSH already verified the password for, the same way
+	 * vms_auth_via_pubkey does for pubkey auth. */
+	char *vms_verified_password;
+#endif
 };
 
 #if DROPBEAR_SVR_PUBKEY_OPTIONS_BUILT

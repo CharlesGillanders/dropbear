@@ -19,17 +19,29 @@ $!
 $! Guarded by DROPBEAR_SSH_STARTED so SYLOGIN.COM (which runs on *every*
 $! login) only spawns the listener once per boot, not once per login.
 $!
-$! IMPORTANT: /INPUT=NLA0:/OUTPUT=... below is not optional even here. A
-$! SPAWNed subprocess without it shares the parent's own terminal for its
-$! SYS$INPUT/SYS$OUTPUT, and DROPBEAR_LISTEN_LOOP.COM never exits - fine
-$! interactively (where the parent's terminal survives the login), fatal if
-$! this were ever run from a context whose terminal goes away (section 22
-$! originally found this wedging SYSTARTUP_VMS.COM's own console solid).
+$! CHANGED (2026-12-11, PORTING.md section 61): DCL SPAWN always creates a
+$! SUBPROCESS, sharing this job (today, SYSTEM's own interactive login) -
+$! which breaks SYS$PERSONA_ASSUME (section 60's pubkey-no-password
+$! mechanism) with SS$_NOCHJIB the instant the listener actually needs it,
+$! confirmed by a real failed end-to-end test. VMS_DETACH_LAUNCH.EXE
+$! (vms/vms_detach_launch.c) replaces SPAWN with SYS$CREPRC/PRC$M_DETACH -
+$! the listener is now a genuinely detached process, its own job, so a
+$! later SYS$PERSONA_ASSUME inside it has no sibling process to conflict
+$! with. DROPBEAR_LISTEN_LOOP.COM is passed as the new process's SYS$INPUT
+$! directly (no "@") - the same "a batch job's SYS$INPUT is its own
+$! submitted command file" idiom VMS batch queues use, since this system's
+$! batch queue manager is disabled (section 20).
 $!
 $ IF F$TRNLNM("DROPBEAR_SSH_STARTED") .NES. "" THEN EXIT
 $ DEFINE/SYSTEM/EXEC DROPBEAR_SSH_STARTED "1"
 $ DEFINE/SYSTEM/EXEC DBRANDOM_SEED DUA1:[DB.ETC]
 $ IF F$SEARCH("DUA1:[DB.OBJ]DROPBEAR.EXE") .EQS. "" THEN EXIT
 $ IF F$SEARCH("DUA1:[DB.ETC]DROPBEAR_SEED.DAT") .EQS. "" THEN EXIT
-$ SPAWN/NOWAIT/NOLOG/INPUT=NLA0:/OUTPUT=DUA1:[DB.ETC]DROPBEAR_LISTEN.LOG/PROCESS="DROPBEAR_SSH" @DUA1:[DB.ETC]DROPBEAR_LISTEN_LOOP.COM
+$ IF F$SEARCH("DUA1:[DB.VMS]VMS_DETACH_LAUNCH.EXE") .EQS. "" THEN EXIT
+$! A plain foreign-command call, not SPAWN/RUN: VMS_DETACH_LAUNCH.EXE's own
+$! job is just the one SYS$CREPRC call (synchronous, near-instant) that
+$! creates the real persistent detached process - unlike the old SPAWN
+$! line, there is no long-running thing to background here.
+$ VMS_DETACH_LAUNCH :== $DUA1:[DB.VMS]VMS_DETACH_LAUNCH.EXE
+$ VMS_DETACH_LAUNCH "DUA1:[DB.ETC]DROPBEAR_LISTEN_LOOP.COM" "DUA1:[DB.ETC]DROPBEAR_LISTEN.LOG"
 $ EXIT

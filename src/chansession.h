@@ -56,6 +56,13 @@ struct ChanSess {
 	 * spawned) - ptycommand() starts it and moves the handle onto the
 	 * Channel itself (see channel.h). NULL until sessionpty() succeeds. */
 	struct VmsPty *vms_pty;
+
+	/* The non-pty exec backend (vms_exec.h, PORTING.md sections 68/70) -
+	 * noptycommand() starts it and moves the handle onto the Channel
+	 * itself, same pattern as vms_pty above. NULL until noptycommand()
+	 * succeeds; mutually exclusive with vms_pty (a channel has a pty or
+	 * doesn't, never both). */
+	struct VmsExec *vms_exec;
 #endif
 
 	/* exit details */

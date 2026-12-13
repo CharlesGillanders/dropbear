@@ -39,6 +39,7 @@
 #include "auth.h"
 #ifdef __VMS
 #include "vms_pty.h"
+#include "vms_exec.h"
 #endif
 
 /* Handles sessions (either shells or programs) requested by the client */
@@ -90,6 +91,14 @@ static int sesscheckclose(struct Channel *channel) {
 	 * instead. This only gives a nominal exit status (0), not LOGINOUT's
 	 * real one - see PORTING.md section 17. */
 	if (chansess->vms_pty && vms_pty_is_eof(chansess->vms_pty)
+			&& chansess->exit.exitpid == -1) {
+		chansess->exit.exitpid = (int)chansess->pid;
+		chansess->exit.exitsignal = -1;
+		chansess->exit.exitstatus = 0;
+	}
+	/* Same nominal-status approach for a non-pty exec session - see
+	 * vms_exec_is_eof()'s own comment and PORTING.md section 68. */
+	if (chansess->vms_exec && vms_exec_is_eof(chansess->vms_exec)
 			&& chansess->exit.exitpid == -1) {
 		chansess->exit.exitpid = (int)chansess->pid;
 		chansess->exit.exitsignal = -1;
@@ -366,6 +375,16 @@ static void cleanupchansess(const struct Channel *channel) {
 		m_free(chansess->tty);
 	}
 
+#ifdef __VMS
+	/* Unlike vms_pty above, a non-pty exec session has no chansess->tty
+	 * at all, so this can't go inside that block - noptycommand() is the
+	 * one place chansess->vms_exec gets set. */
+	if (chansess->vms_exec) {
+		vms_exec_close(chansess->vms_exec);
+		chansess->vms_exec = NULL;
+	}
+#endif
+
 #if DROPBEAR_X11FWD
 	x11cleanup(chansess);
 #endif
@@ -519,10 +538,13 @@ static int sessionwinchange(const struct ChanSess *chansess) {
 	termh = buf_getint(ses.payload);
 
 #ifdef __VMS
-	/* IO$_SETMODE window-size equivalent not yet implemented (PORTING.md
-	 * section 17) - the payload above is still consumed so the packet
-	 * framing stays in sync, the resize itself is just not applied yet. */
-	(void)termc; (void)termr; (void)termw; (void)termh;
+	/* PORTING.md section 67 (Phase 2): real resize via IO$_SETMODE, not
+	 * just payload consumption to keep framing in sync. termw/termh are
+	 * pixel dimensions - VMS's terminal characteristics only track
+	 * character width/height (tt_page_width/tt_length), same as the Unix
+	 * side's own winsize struct ignoring pixels in practice. */
+	(void)termw; (void)termh;
+	vms_pty_set_winsize(chansess->vms_pty, termc, termr);
 #else
 	pty_change_window_size(chansess->master, termr, termc, termw, termh);
 #endif
@@ -843,18 +865,44 @@ static int sessioncommand(struct Channel *channel, struct ChanSess *chansess,
  * pty.
  * Returns DROPBEAR_SUCCESS or DROPBEAR_FAILURE */
 static int noptycommand(struct Channel *channel, struct ChanSess *chansess) {
+#ifdef __VMS
+	int fd;
+#else
 	int ret;
+#endif
 
 	TRACE(("enter noptycommand"))
 #ifdef __VMS
-	/* Running a command/subsystem (sftp, exec, etc.) without a pty needs a
-	 * separate VMS mechanism (no fork() to redirect fds onto, and no pty to
-	 * reuse) that hasn't been built yet - this port's primary target is
-	 * interactive shell access via ptycommand() below. See PORTING.md
-	 * section 17. */
-	(void)channel;
-	dropbear_log(LOG_WARNING, "VMS: non-pty command execution not implemented");
-	return DROPBEAR_FAILURE;
+	/* PORTING.md sections 68/70: a command-less, pty-less "shell" request
+	 * has nothing useful to run on VMS (there's no live terminal for a
+	 * human to type DCL commands at, and no equivalent of handing back a
+	 * raw interactive DCL session over a plain mailbox) - this port's
+	 * interactive-shell target is ptycommand() below. Only a real "exec"/
+	 * "subsystem" command is supported here. */
+	if (chansess->cmd == NULL) {
+		dropbear_log(LOG_WARNING, "VMS: a shell without a pty isn't supported - use an exec command");
+		return DROPBEAR_FAILURE;
+	}
+
+	fd = vms_exec_start(ses.authstate.pw_name, chansess->cmd, &chansess->vms_exec);
+	if (fd < 0) {
+		dropbear_log(LOG_WARNING, "noptycommand: failed to start VMS exec");
+		return DROPBEAR_FAILURE;
+	}
+
+	/* Same nonzero-sentinel-only use as ptycommand()'s own chansess->pid -
+	 * nothing waitpid()s on it. */
+	chansess->pid = (pid_t)vms_exec_pid(chansess->vms_exec);
+
+	channel->vms_exec = chansess->vms_exec;
+	channel->writefd = fd;
+	channel->readfd = fd;
+	channel->bidir_fd = 1;
+	ses.maxfd = MAX(ses.maxfd, fd);
+	setnonblocking(fd);
+
+	TRACE(("leave noptycommand"))
+	return DROPBEAR_SUCCESS;
 #else
 	ret = spawn_command(execchild, chansess,
 			&channel->writefd, &channel->readfd, &channel->errfd,
@@ -911,7 +959,31 @@ static int ptycommand(struct Channel *channel, struct ChanSess *chansess) {
 		return DROPBEAR_FAILURE;
 	}
 
-	fd = vms_pty_start(chansess->vms_pty);
+	/* PORTING.md section 60: a session already authenticated via SSH
+	 * pubkey (no VMS password involved anywhere) can skip LOGINOUT's own
+	 * redundant password dialog entirely - vms_pty_start_pubkey() spawns
+	 * it directly under the already-authenticated identity instead.
+	 * ses.authstate.pw_name is the authenticated username looked up
+	 * earlier (checkusername()), not anything typed into this pty. */
+	if (ses.authstate.vms_auth_via_pubkey) {
+		fd = vms_pty_start_pubkey(chansess->vms_pty, ses.authstate.pw_name);
+	} else if (ses.authstate.vms_verified_password) {
+		/* PORTING.md section 65: SSH password auth already got a real
+		 * yes from LOGINOUT for these credentials (vms_verify_password())
+		 * - skip vms_pty_start()'s own synthetic Username:/Password:
+		 * collector, which would otherwise ask again (the old "double
+		 * login" behaviour this exact field exists to avoid). Only ever
+		 * needed once, so it's burned and cleared the moment it's used,
+		 * same as any other one-shot secret in this codebase. */
+		fd = vms_pty_start_password(chansess->vms_pty, ses.authstate.pw_name,
+				ses.authstate.vms_verified_password);
+		m_burn(ses.authstate.vms_verified_password,
+				strlen(ses.authstate.vms_verified_password));
+		m_free(ses.authstate.vms_verified_password);
+		ses.authstate.vms_verified_password = NULL;
+	} else {
+		fd = vms_pty_start(chansess->vms_pty);
+	}
 	if (fd < 0) {
 		dropbear_log(LOG_WARNING, "ptycommand: failed to start pty/LOGINOUT");
 		return DROPBEAR_FAILURE;

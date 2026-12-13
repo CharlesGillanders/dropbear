@@ -67,9 +67,11 @@
 #define DROPBEAR_CLI_NETCAT          0
 
 /* ---- authentication --------------------------------------------------- */
-/* v1: SSH public-key auth, then the normal VMS Username:/Password: on the
-   pseudo-terminal (the memo's "double login"). No SSH password auth. */
-#define DROPBEAR_SVR_PASSWORD_AUTH   0
+/* PORTING.md section 65: real SSH password auth, checked via a disposable
+   per-attempt LOGINOUT.EXE spawn (vms_verify_password(), vms_pty.c) - gives
+   normal SSH accept/reject-and-retry semantics. Pubkey auth (section 60-62)
+   remains the no-VMS-password-needed path when a key is set up. */
+#define DROPBEAR_SVR_PASSWORD_AUTH   1
 #define DROPBEAR_SVR_PAM_AUTH        0
 #define DROPBEAR_SVR_PUBKEY_AUTH     1
 #define DROPBEAR_SVR_PUBKEY_OPTIONS  0

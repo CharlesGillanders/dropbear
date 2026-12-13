@@ -33,6 +33,7 @@ src/netio.c
 src/kex-dh.c
 src/svr-kex.c
 src/svr-auth.c
+src/svr-authpasswd.c
 src/svr-authpubkey.c
 src/svr-session.c
 src/svr-service.c
@@ -42,3 +43,5 @@ src/svr-main.c
 vms/vms_pty.c
 vms/vms_random.c
 vms/vms_snprintf.c
+vms/vms_relay.c
+vms/vms_exec.c

@@ -30,10 +30,14 @@
 #include "dbutil.h"
 #include "auth.h"
 #include "runopts.h"
+#ifdef __VMS
+#include "vms_pty.h"
+#endif
 
 #if DROPBEAR_SVR_PASSWORD_AUTH
 
-/* not constant time when strings are differing lengths. 
+#ifndef __VMS
+/* not constant time when strings are differing lengths.
  string content isn't leaked, and crypt hashes are predictable length. */
 static int constant_time_strcmp(const char* a, const char* b) {
 	size_t la = strlen(a);
@@ -45,16 +49,20 @@ static int constant_time_strcmp(const char* a, const char* b) {
 
 	return constant_time_memcmp(a, b, la);
 }
+#endif
 
 /* Process a password auth request, sending success or failure messages as
  * appropriate */
 void svr_auth_password(int valid_user) {
-	
+
+#ifndef __VMS
 	char * passwdcrypt = NULL; /* the crypt from /etc/passwd or /etc/shadow */
 	char * testcrypt = NULL; /* crypt generated from the user's password sent */
+#endif
 	char * password = NULL;
 	unsigned int passwordlen;
 	unsigned int changepw;
+	int password_ok = 0;
 
 	/* check if client wants to change password */
 	changepw = buf_getbool(ses.payload);
@@ -66,9 +74,24 @@ void svr_auth_password(int valid_user) {
 
 	password = buf_getstring(ses.payload, &passwordlen);
 	if (valid_user && passwordlen <= DROPBEAR_MAX_PASSWORD_LEN) {
+#ifdef __VMS
+		/* The real check - LOGINOUT.EXE against SYSUAF, not this port's own
+		 * code - PORTING.md sections 63-64 confirmed there's no safe
+		 * in-process VMS primitive for this on VAX. */
+		password_ok = vms_verify_password(ses.authstate.pw_name, password);
+		if (password_ok) {
+			/* Consumed (and cleared) by ptycommand()'s
+			 * vms_pty_start_password() the moment the real session's own
+			 * channel opens - see auth.h's struct comment. Saved here,
+			 * before the burn below, since this is the only place this
+			 * port ever has the real plaintext password. */
+			ses.authstate.vms_verified_password = m_strdup(password);
+		}
+#else
 		/* the first bytes of passwdcrypt are the salt */
 		passwdcrypt = ses.authstate.pw_passwd;
 		testcrypt = crypt(password, passwdcrypt);
+#endif
 	}
 	m_burn(password, passwordlen);
 	m_free(password);
@@ -89,6 +112,7 @@ void svr_auth_password(int valid_user) {
 		return;
 	}
 
+#ifndef __VMS
 	if (testcrypt == NULL) {
 		/* crypt() with an invalid salt like "!!" */
 		dropbear_log(LOG_WARNING, "User account '%s' is locked",
@@ -105,7 +129,10 @@ void svr_auth_password(int valid_user) {
 		return;
 	}
 
-	if (constant_time_strcmp(testcrypt, passwdcrypt) == 0) {
+	password_ok = (constant_time_strcmp(testcrypt, passwdcrypt) == 0);
+#endif
+
+	if (password_ok) {
 		if (svr_opts.multiauthmethod && (ses.authstate.authtypes & ~AUTH_TYPE_PASSWORD)) {
 			/* successful password authentication, but extra auth required */
 			dropbear_log(LOG_NOTICE,

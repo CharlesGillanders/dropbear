@@ -1,0 +1,79 @@
+	.TITLE	VMS_SETJIB_KRNL
+	.PSECT	$CODE,EXE,NOWRT,SHR
+
+	.EXTRN	SCH$GL_PCBVEC
+
+;
+; PORTING.md section 43. Called via SYS$CMKRNL from vms_pty.c's
+; vms_set_jib_username() with a standard VMS argument list (not shared
+; global data - an earlier version used globals the C side set before
+; the call, but DEC C's /EXTERN=COMMON, already used elsewhere in this
+; build, silently placed vms_pty.c's own extern declarations in their
+; own COMMON-style storage, disconnected from this module's globals of
+; the same name: same symbol name, two different pieces of memory, no
+; link-time error either way. An arglist sidesteps that ambiguity
+; entirely): 4(AP) = target PID, 8(AP) = address of a 12-byte username
+; buffer, 12(AP) = address of a longword to receive the JIB address
+; found (0 if none) - a diagnostic to confirm which JIB this routine
+; writes to, since the write has reported success (R0=1, correct
+; PID/name) while SHOW USERS still shows the wrong name.
+;
+; Linear-scans SCH$GL_PCBVEC (bounded by MAXPROCESSCNT, confirmed 300 on
+; this system via SYSGEN) for the PCB whose PCB$L_EPID (offset 100)
+; matches the target PID, then overwrites that process's JIB$T_USERNAME
+; (12 bytes at JIB+12) from the given buffer. All offsets (PCB$L_EPID=
+; 100, PCB$L_JIB=124, JIB$T_USERNAME=12) were confirmed directly via SDA
+; EXAMINE against a real running process before writing this, not taken
+; from documentation alone.
+;
+; Returns (as R0, which SYS$CMKRNL passes through as its own status):
+; 1 = found and patched, 2 = PID not found.
+;
+; This is deliberately the simplest version proven safe across many
+; real test runs (single MOVC3, one output arg) - an intermediate
+; version added a second MOVC3 for a readback diagnostic and crashed
+; the system twice with a fatal SSRVEXCEPT bugcheck (VAX MOVC3 clobbers
+; R0-R3 as an intrinsic part of its own execution; the second MOVC3
+; ended up reading through a register MOVC3 itself had just zeroed).
+; Reverted to this known-safe form rather than risk a third crash.
+;
+; PORTING.md section 44: a follow-on attempt extended this routine to
+; also directly overwrite PCB$L_UIC (offset 200, located empirically via
+; SDA against two live processes' own already-known UICs) to work around
+; SYS$CREPRC/DCL.EXE silently ignoring a different uic argument. That
+; write - a single plain MOVL, no MOVC3 involved - crashed the system
+; with a fatal bugcheck on the very first real test. Reverted immediately;
+; do not re-add a PCB$L_UIC write here without a real explanation of why
+; the earlier crash happened (not just "it used a different instruction
+; than the thing that crashed before") and a full OpenVMS source/listing
+; cross-check, not just an SDA address-dump guess - whatever synchronized
+; state (quota structures, rights database entries, access rights blocks)
+; a real UIC change needs to touch, this routine doesn't, and evidently
+; that matters.
+
+VMS_SETJIB_KRNL::
+	.WORD	^M<R2,R3,R4,R5,R6>
+	MOVL	4(AP),R2
+	MOVL	8(AP),R3
+	MOVL	12(AP),R6
+	MOVL	SCH$GL_PCBVEC,R4
+	CLRL	R0
+	CLRL	(R6)
+10$:	CMPL	R0,#300
+	BGEQ	40$
+	MOVL	(R4)[R0],R5
+	BEQL	30$
+	CMPL	100(R5),R2
+	BNEQ	30$
+	MOVL	124(R5),R1
+	BEQL	40$
+	MOVL	R1,(R6)
+	MOVC3	#12,(R3),12(R1)
+	MOVL	#1,R0
+	RET
+30$:	INCL	R0
+	BRB	10$
+40$:	MOVL	#2,R0
+	RET
+
+	.END

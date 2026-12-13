@@ -31,6 +31,11 @@
 #include "dbrandom.h"
 #include "crypto_desc.h"
 
+#ifdef __VMS
+#include "vms_pty.h"
+#include "vms_relay.h"
+#endif
+
 static size_t listensockets(int *sock, size_t sockcount, int *maxfd);
 static void sigchld_handler(int dummy);
 static void sigsegv_handler(int);
@@ -38,6 +43,9 @@ static void sigintterm_handler(int fish);
 static void main_inetd(void);
 static void main_noinetd(int argc, char ** argv, const char* multipath);
 static void commonsetup(void);
+#ifdef __VMS
+static void vms_relay_run_worker(int port) ATTRIB_NORETURN;
+#endif
 
 #if defined(DBMULTI_dropbear) || !DROPBEAR_MULTI
 #if defined(DBMULTI_dropbear) && DROPBEAR_MULTI
@@ -58,6 +66,21 @@ int main(int argc, char ** argv)
 	if (argc < 1) {
 		dropbear_exit("Bad argc");
 	}
+
+#ifdef __VMS
+	/* Multi-session support (PORTING.md section 67): SYS$CREPRC gives this
+	 * process no real argv, so a relay worker launched by
+	 * vms_relay_launch_worker() can't be told "run normally" via a flag -
+	 * it's identified by its own process name instead (set by the
+	 * launcher), checked here before svr_getopts() ever looks at argv. */
+	{
+		int relay_port = vms_relay_worker_port();
+		if (relay_port >= 0) {
+			vms_relay_run_worker(relay_port);
+			/* notreached */
+		}
+	}
+#endif
 
 	/* get commandline options */
 	svr_getopts(argc, argv);
@@ -142,6 +165,45 @@ static void main_inetd() {
 }
 #endif /* INETD_MODE */
 
+#ifdef __VMS
+/* Multi-session support (PORTING.md section 67). Runs in a freshly
+ * SYS$CREPRC'd detached worker process: connect()s back to the listener's
+ * throwaway loopback socket (a socket THIS process creates itself, so
+ * select() etc. behave completely normally on it - see vms_relay.c for why
+ * that distinction matters) and then runs the exact same svr_session() the
+ * non-VMS inetd path already uses. No command-line options are available
+ * (svr_getopts() is skipped entirely for a worker - see main() above), so
+ * this relies only on svr_opts' built-in defaults (host key paths etc.),
+ * same as every other VMS invocation that passes "-F -R" for little other
+ * reason. childpipe is passed as -1: the MAX_UNAUTH_CLIENTS/per-IP
+ * preauth-count throttle that childpipe otherwise supports is a listener
+ * mechanism that doesn't apply once the session has already moved to its
+ * own worker process - m_close(-1) in svr-auth.c is a safe no-op. */
+static void vms_relay_run_worker(int port) {
+	int sock;
+	struct sockaddr_in addr;
+
+	commonsetup();
+	seedrandom();
+
+	sock = socket(AF_INET, SOCK_STREAM, 0);
+	if (sock < 0) {
+		dropbear_exit("vms relay worker: socket() failed");
+	}
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(0x7F000001); /* 127.0.0.1 */
+	addr.sin_port = htons((unsigned short)port);
+
+	if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+		dropbear_exit("vms relay worker: connect() to loopback port %d failed", port);
+	}
+
+	svr_session(sock, -1);
+	/* notreached */
+}
+#endif /* __VMS */
+
 #if NON_INETD_MODE
 static void main_noinetd(int argc, char ** argv, const char* multipath) {
 	fd_set fds;
@@ -159,6 +221,23 @@ static void main_noinetd(int argc, char ** argv, const char* multipath) {
 	int childsock;
 	int childpipe[2];
 
+#ifdef __VMS
+	/* Multi-session support (PORTING.md section 67): each slot is one live
+	 * session being relayed between the real client socket and the
+	 * loopback socket its detached worker connected with. Both fds are
+	 * ones THIS process (the listener) created itself (accept()/accept()),
+	 * so select() on them is exactly as well-behaved as on listensocks[]
+	 * below - the worker is the one using the "process creates its own
+	 * socket" trick, not the listener, but the listener benefits from the
+	 * same rule for its half of each pair. */
+#define VMS_MAX_RELAYS MAX_UNAUTH_CLIENTS
+	struct {
+		int client_sock;
+		int relay_sock;
+	} vms_relays[VMS_MAX_RELAYS];
+	unsigned int vms_relay_count = 0;
+#endif
+
 	(void)argc;
 	(void)argv;
 	(void)multipath;
@@ -173,6 +252,13 @@ static void main_noinetd(int argc, char ** argv, const char* multipath) {
 		childpipes[i] = -1;
 	}
 	memset(preauth_addrs, 0x0, sizeof(preauth_addrs));
+
+#ifdef __VMS
+	for (i = 0; i < VMS_MAX_RELAYS; i++) {
+		vms_relays[i].client_sock = -1;
+		vms_relays[i].relay_sock = -1;
+	}
+#endif
 
 	/* Set up the listening sockets */
 	listensockcount = listensockets(listensocks, MAX_LISTEN_ADDR, &maxsock);
@@ -242,6 +328,18 @@ static void main_noinetd(int argc, char ** argv, const char* multipath) {
 			}
 		}
 
+#ifdef __VMS
+		/* active relayed sessions (PORTING.md section 67) */
+		for (i = 0; i < VMS_MAX_RELAYS; i++) {
+			if (vms_relays[i].client_sock >= 0) {
+				dropbear_fd_set(vms_relays[i].client_sock, &fds);
+				dropbear_fd_set(vms_relays[i].relay_sock, &fds);
+				maxsock = MAX(maxsock, vms_relays[i].client_sock);
+				maxsock = MAX(maxsock, vms_relays[i].relay_sock);
+			}
+		}
+#endif
+
 		val = select(maxsock+1, &fds, NULL, NULL, NULL);
 
 		if (ses.exitflag) {
@@ -270,6 +368,46 @@ static void main_noinetd(int argc, char ** argv, const char* multipath) {
 				m_free(preauth_addrs[i]);
 			}
 		}
+
+#ifdef __VMS
+		/* Shuffle bytes for every active relayed session (section 67). A
+		 * read returning 0 or -1 on either side of a pair means that side
+		 * is gone - close both fds and free the slot; a clean client
+		 * disconnect and a worker crash look the same here, which is
+		 * fine, both mean "end this relay". */
+		for (i = 0; i < VMS_MAX_RELAYS; i++) {
+			char relaybuf[4096];
+			ssize_t n;
+
+			if (vms_relays[i].client_sock < 0) {
+				continue;
+			}
+
+			if (FD_ISSET(vms_relays[i].client_sock, &fds)) {
+				n = read(vms_relays[i].client_sock, relaybuf, sizeof(relaybuf));
+				if (n <= 0 || write(vms_relays[i].relay_sock, relaybuf, n) != n) {
+					m_close(vms_relays[i].client_sock);
+					m_close(vms_relays[i].relay_sock);
+					vms_relays[i].client_sock = -1;
+					vms_relays[i].relay_sock = -1;
+					vms_relay_count--;
+					continue;
+				}
+			}
+
+			if (FD_ISSET(vms_relays[i].relay_sock, &fds)) {
+				n = read(vms_relays[i].relay_sock, relaybuf, sizeof(relaybuf));
+				if (n <= 0 || write(vms_relays[i].client_sock, relaybuf, n) != n) {
+					m_close(vms_relays[i].client_sock);
+					m_close(vms_relays[i].relay_sock);
+					vms_relays[i].client_sock = -1;
+					vms_relays[i].relay_sock = -1;
+					vms_relay_count--;
+					continue;
+				}
+			}
+		}
+#endif
 
 		/* handle each socket which has something to say */
 		for (i = 0; i < listensockcount; i++) {
@@ -307,6 +445,92 @@ static void main_noinetd(int argc, char ** argv, const char* multipath) {
 			/* Limit the number of unauthenticated connections per IP */
 			getaddrstring(&remoteaddr, &remote_host, NULL, 0);
 
+#ifdef __VMS
+			/* Multi-session support (PORTING.md section 67): each
+			 * connection gets its own detached worker process instead of
+			 * running inline, so there's no per-connection pipe/fork here
+			 * at all - just a cap on total concurrent sessions. (The
+			 * original per-source-IP granularity isn't replicated yet;
+			 * flagged as a known simplification, not a correctness gap -
+			 * it's strictly more concurrency than the single-connection
+			 * status quo this phase replaces.) */
+			if (vms_relay_count >= VMS_MAX_RELAYS) {
+				dropbear_log(LOG_WARNING, "Too many concurrent sessions, rejecting %s", remote_host);
+				goto out;
+			}
+
+			seedrandom();
+
+			{
+				int relay_listen, relay_sock, relay_port;
+				struct sockaddr_in relay_addr;
+				int relay_addrlen = sizeof(relay_addr);
+				fd_set relay_fds;
+				struct timeval relay_tv;
+
+				relay_listen = socket(AF_INET, SOCK_STREAM, 0);
+				if (relay_listen < 0) {
+					dropbear_log(LOG_WARNING, "vms relay: socket() failed");
+					goto out;
+				}
+				memset(&relay_addr, 0, sizeof(relay_addr));
+				relay_addr.sin_family = AF_INET;
+				relay_addr.sin_addr.s_addr = htonl(0x7F000001); /* 127.0.0.1 */
+				relay_addr.sin_port = 0;
+				if (bind(relay_listen, (struct sockaddr*)&relay_addr, sizeof(relay_addr)) < 0
+						|| listen(relay_listen, 1) < 0
+						|| getsockname(relay_listen, (struct sockaddr*)&relay_addr, &relay_addrlen) < 0) {
+					dropbear_log(LOG_WARNING, "vms relay: loopback setup failed");
+					m_close(relay_listen);
+					goto out;
+				}
+				relay_port = ntohs(relay_addr.sin_port);
+
+				if (vms_relay_launch_worker(relay_port) < 0) {
+					dropbear_log(LOG_WARNING, "vms relay: failed to launch worker");
+					m_close(relay_listen);
+					goto out;
+				}
+
+				/* Bound the wait for the just-launched worker's own
+				 * connect() - process creation/image activation is the
+				 * only thing this blocks on, not the session itself. */
+				DROPBEAR_FD_ZERO(&relay_fds);
+				dropbear_fd_set(relay_listen, &relay_fds);
+				relay_tv.tv_sec = 15;
+				relay_tv.tv_usec = 0;
+				if (select(relay_listen + 1, &relay_fds, NULL, NULL, &relay_tv) <= 0) {
+					dropbear_log(LOG_WARNING, "vms relay: worker never connected back");
+					m_close(relay_listen);
+					goto out;
+				}
+				relay_sock = accept(relay_listen, (struct sockaddr*)&relay_addr, &relay_addrlen);
+				m_close(relay_listen);
+				if (relay_sock < 0) {
+					dropbear_log(LOG_WARNING, "vms relay: accept() of worker failed");
+					goto out;
+				}
+
+				for (j = 0; j < VMS_MAX_RELAYS; j++) {
+					if (vms_relays[j].client_sock < 0) {
+						break;
+					}
+				}
+				vms_relays[j].client_sock = childsock;
+				vms_relays[j].relay_sock = relay_sock;
+				vms_relay_count++;
+				maxsock = MAX(maxsock, MAX(childsock, relay_sock));
+
+				if (strchr(remote_host, ':') != NULL) {
+					dropbear_log(LOG_INFO, "Connection from [%s] handed to worker", remote_host);
+				} else {
+					dropbear_log(LOG_INFO, "Connection from %s handed to worker", remote_host);
+				}
+				m_free(remote_host);
+				remote_host = NULL;
+			}
+			continue;
+#else
 			num_unauthed_for_addr = 0;
 			num_unauthed_total = 0;
 			for (j = 0; j < MAX_UNAUTH_CLIENTS; j++) {
@@ -422,6 +646,7 @@ static void main_noinetd(int argc, char ** argv, const char* multipath) {
 				/* don't return */
 				dropbear_assert(0);
 			}
+#endif /* __VMS */
 
 out:
 			/* This section is important for the parent too */

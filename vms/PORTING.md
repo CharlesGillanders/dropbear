@@ -3238,3 +3238,2530 @@ account's real directory, e.g. `DUA1:[TESTSSH]`, not `SYS$SYSROOT:[SYSMGR]`); lo
 logout always complete cleanly with correct accounting output, every time tested. The
 one remaining symptom is cosmetic: a single extra, harmless DCL warning line, once per
 login, that doesn't affect what command DCL actually executes next.
+
+## 44. Phase 3: the wrapper dead end fully exhausted, self-detach + persona tried and
+    refuted, and a kernel-mode UIC patch that crashed the system (2026-12-10)
+
+Picking back up on section 42's one open, non-cosmetic-believed gap (`SHOW USERS`
+displaying `SYSTEM` instead of the real account), continued down the path already in
+flight across the previous session: a separate `vms_dcl_wrapper.c` image, given the
+real UIC directly by `SYS$CREPRC`, that would then spawn the real `DCL.EXE` as its own
+child with `uic=0` (inherit), sidestepping `DCL.EXE`'s own refusal to accept an explicit
+different UIC (confirmed back in section 40). **This was exhaustively tested and fully
+refuted this session**: every combination of UIC (explicit vs 0/inherit), privilege
+level (real vs full `0xFFFFFFFF,0xFFFFFFFF`, on both the wrapper and the child),
+detached vs subprocess creation, real PQL quotas vs `quota=0`, and wrapper process
+lifetime (kept alive with `sleep(60)` instead of exiting immediately) was tried - in
+every single case, `DCL.EXE` reliably died within about a second of being spawned by
+the wrapper, confirmed gone via SDA (`SHOW PROCESS/PCB <pid>` → `%SDA-E-BADPROC`). A
+trivial non-DCL test image (`SLEEPER.EXE`), spawned the exact same way from the exact
+same wrapper code path, survived fine every time - this is specific to `DCL.EXE`, not a
+general "can the wrapper spawn children" problem, and the root cause was never found.
+
+**`SYS$PERSONA_CREATE`/`SYS$PERSONA_ASSUME` tried next, after confirming they exist and
+link on this VAX's VMS 7.3** (contrary to an unverified claim that they're
+Alpha/Itanium/x86-64-only - confirmed via `SEARCH SYS$LIBRARY:STARLET.MLB` and the real
+`GNU_CC:[000000.INCLUDE.VMS]SYS$ROUTINES.H`/`IMPDEF.H`). `SYS$PERSONA_ASSUME` fails with
+`%SYSTEM-E-NOCHJIB` ("more than one process in job; JIB not changed") when called from
+a process whose job has more than one member - true of the real listener, since it's
+always started via DCL's `SPAWN` from an interactive session and inherits that
+session's job. Built a self-detach mechanism (`vms_self_detach_if_needed()`,
+`vms_pty.c`/`.h`, called as the very first statement in `svr-main.c`'s `main()`): the
+listener re-`$CREPRC`s itself as a genuinely detached copy (its own single-member job,
+recognized on the next run via its own process name, `"SSHLISTEN"`, set at creation),
+synthesizing the hardcoded `{"dropbear","-F","-R"}` argv `$CREPRC` has no way to pass
+through, then exits - but not before polling (`LIB$GETJPI(JPI$_PID)`) until the
+detached copy's whole connection lifecycle finishes, since `DROPBEAR_LISTEN_LOOP.COM`'s
+`GOTO LOOP` would otherwise race ahead and spin up a fresh self-detach on every pass.
+Needed real I/O redirection on that inner `$CREPRC` (matching `DROPBEAR_LISTEN_LOOP.COM`'s
+own `/INPUT=NLA0:/OUTPUT=...LOG` exactly) - passing `0` for input/output/error, which
+seemed harmless, left the detached copy with no usable I/O at all, crashing it on its
+first `dropbear_log()` call (symptom: instant "Connection reset by peer" on any real SSH
+attempt). Also found and fixed a real `LIB$GETJPI` calling-convention bug along the way:
+a string-valued item code (`JPI$_PRCNAM`) needs a proper string descriptor for its
+`resultant_string` argument, not a raw buffer pointer - passing a raw buffer silently
+returned a 0-length result every time (`%LIB-S-STRTRU`), making the self-detached copy
+never recognize itself and loop. Once all of this was fixed, self-detach worked cleanly
+(verified via `SHOW SYSTEM`: exactly one `SYSTEM_1` + one `SSHLISTEN`, no runaway loop).
+
+**With self-detach working, `SYS$PERSONA_ASSUME` finally succeeded (no more
+`NOCHJIB`) - but it doesn't actually change anything useful.** Added diagnostics
+logging `JPI$_UIC` immediately before and after `SYS$PERSONA_CREATE`/`ASSUME`: both
+calls report success, but `uic_before` and `uic_after` are identical every time - the
+live process's own `JPI$_UIC` is simply never updated by a successful `PERSONA_ASSUME`.
+Passing `uic=0` (inherit) to the subsequent `$CREPRC(DCL.EXE)` therefore inherits
+exactly the same (wrong) UIC as before persona was ever involved; passing the real UIC
+explicitly hits the exact same DCL.EXE-ignores-it behavior confirmed back in section
+40/42. Both were tested against a real SSH login; both still showed `SYSTEM`.
+
+**Checked whether section 42's "purely cosmetic" conclusion was actually true, and it
+wasn't: the real, security-relevant UIC is wrong too, not just the `SHOW USERS` display
+name.** `F$GETJPI("","UIC")` and `F$USER()`, run for real inside an authenticated
+`TESTSSH` session, both returned `[SYSTEM]` - this is the account's live `PCB$L_UIC`,
+not `JIB$T_USERNAME` (the field `vms_set_jib_username()`, section 43, already patches
+for the display-only gap). `SHOW PROCESS/ID=<pid>`'s "User Identifier" field agreed.
+Section 42's belief that only the display name was wrong was never actually verified
+this directly at the time - it was wrong, and this is a real, outstanding, exploitable
+gap: every VMS SSH session this port creates runs with the authenticated listener's own
+UIC (always `SYSTEM` in this project's testing), not the SSH-authenticated account's.
+
+**Found `PCB$L_UIC`'s real offset via SDA, extended the existing section-43 kernel-mode
+JIB patch to also overwrite it directly - and crashed the system on the very first real
+test.** Dumped two different live processes' PCBs via `ANALYZE/SYSTEM` → `SHOW
+PROCESS/PCB/ID=<pid>` (for the PCB base address and each process's own already-known
+UIC) → `EXAMINE <addr>;<len>`, located each one's UIC value in the raw bytes, and both
+agreed on the same offset, 200 (0xC8) bytes from the PCB base. Added a single plain
+`MOVL` to `vms_setjib.mar`'s existing kernel-mode routine (no `MOVC3`, so it shouldn't
+have been vulnerable to the register-clobbering hazard that crashed an earlier version
+of the *username* patch, documented in that file's own comment) writing the real UIC
+there, right after `vms_pty_spawn_dcl()`'s `$CREPRC` succeeds. **This bugchecked the
+whole VAX the very first time a real SSH login exercised it** - `vaxctl`'s console
+showed a full crash dump being written, and the system needed a `vaxctl stop
+--force`/`start` cycle to recover (clean recovery, no lasting damage - confirmed
+healthy afterward, full `SHOW SYSTEM` and a real login/logout both working normally
+again on the reverted build). **Reverted immediately**: `vms_setjib.mar` is back to its
+exact section-43 form (JIB username patch only), `vms_set_jib_username()`'s signature
+and call site reverted to match. Confirmed the reverted build is stable: rebuilt,
+relinked, restarted the listener, and ran a real login+logout with no crash.
+
+**Root cause of the crash not investigated further this session** - directly poking a
+process's live UIC from kernel mode evidently isn't as simple as overwriting one
+longword; real VMS UIC changes almost certainly need to touch other synchronized state
+(quota structures, the rights database, access rights blocks, cached ACL evaluation,
+or something else entirely) that this minimal patch never touched, and VMS's own
+internal consistency checking caught that at the worst possible time. **Do not retry
+this approach without first finding actual VMS kernel source or detailed internals
+documentation explaining what `$SETUAI`/real UIC changes legitimately need to
+do** - an SDA address match alone is not enough justification for a second attempt,
+as this session's crash demonstrates.
+
+### Where this leaves the project
+
+The UIC bug - SSH sessions running under the listener's own UIC (`SYSTEM` in every
+test) instead of the authenticated account's real UIC - is confirmed, real, and
+**still unresolved**. Every approach tried across this project's history has failed for
+a different reason:
+- Direct `$CREPRC(DCL.EXE, uic=<explicit>)`: silently ignored by `DCL.EXE` (section 40).
+- A wrapper image with the real UIC, spawning `DCL.EXE` as its own child with
+  `uic=0`/inherit: `DCL.EXE` reliably dies within ~1 second, root cause never found
+  despite exhaustive testing (this section).
+- `SYS$PERSONA_CREATE`/`ASSUME` in the listener, then `uic=0`/inherit or explicit:
+  `PERSONA_ASSUME` succeeds but never changes the live process's own `JPI$_UIC`, so
+  neither variant changes anything (this section).
+- Kernel-mode direct `PCB$L_UIC` overwrite: crashes the system (this section).
+
+Not yet tried: the full `SYS$GETUAI`-driven re-implementation of what `LOGINOUT` itself
+does for cases like this (rights database/ACL/quota synchronization alongside the UIC
+change), which may be unavoidable - this looks like it needs to be done the way VMS
+itself does it internally, not via a single targeted patch. Also not tried: asking
+whether `TCPIP$INETACP`'s own internal login path (which gets this right for
+telnet/FTP) does anything this project's `$CREPRC`-based approach fundamentally can't
+replicate without equivalent privilege or a documented-but-not-yet-found mechanism.
+This is a real, security-relevant open question, not a cosmetic one, and needs
+Charles's input on how to proceed before more unverified kernel-mode attempts are made.
+
+## 45. Phase 3: researched the UIC bug further (no live testing this time, after the
+    previous session's crash) - two more dead ends confirmed, and the real structural
+    reason the LOGINOUT+PRC$M_INTER path can likely never work on this platform
+    (2026-12-10)
+
+User asked to research further after section 44's kernel-patch crash, rather than try
+anything else live on the VAX. Pure documentation/web research this session - no VAX
+commands run except the one read-only `SEARCH` below.
+
+**`PRC$M_IMPERSONATE` - a documented flag for exactly this problem ("no restriction on
+the UIC that can be specified for a detached process" with IMPERSONATE privilege) -
+does not exist on this VAX's VMS 7.3 at all.** Confirmed directly: `SEARCH
+GNU_CC:[000000.INCLUDE.VMS]PRCDEF.H "IMPERSONATE"` found nothing, and the file's full
+flag list stops at `PRC$V_TCB` (17) - no `IMPERSONATE` bit defined anywhere. Community
+reports place this flag at VMS versions "> 7.3-2" (this system is plain 7.3) and on
+Alpha/Itanium; like `$ACM`/`$ACMW` (section 41), it's a feature that was never
+backported to this platform/version. Dead end, same shape as section 41's finding.
+
+**What LOGINOUT actually does when it switches identity, per HPE forum consensus: it
+looks up the real UIC from `SYSUAF.DAT` based on whatever username it collects through
+its own interactive dialog, and the caller's `$CREPRC` uic argument becomes irrelevant**
+("the parameters for the call to $CREPRC are largely irrelevant, being superseded by
+stuff looked up in SYSUAF.DAT (and that includes the UIC)"). This is consistent with
+everything this project has found: `LOGINOUT.EXE` with `PRC$M_INTER` (section 40) *does*
+show a real dialog and presumably *does* do this correct, SYSUAF-driven identity
+switch - but `PRC$M_INTER` is also exactly the flag that makes the post-login `$`
+prompt stall forever (section 40's core finding), so this port has never actually been
+able to observe whether the resulting UIC would have been correct - the session dies
+(from this port's perspective) before DCL ever gets a chance to prove it one way or
+the other.
+
+**Found the likely structural reason for that stall, confirming section 39's
+unconfirmed leading theory.** Section 39 found that a real telnet session's pty has
+`DEV$M_RTT` ("Remote TerminaL") set, while this port's `PTD$CREATE`-made pty never
+does, and guessed this might be a hard platform limitation rather than something
+fixable from unprivileged code - but didn't confirm it from documentation. This session
+found the confirmation: the OpenVMS I/O User's Reference Manual (V8.4, section 6.1.1,
+"Creating a Pseudoterminal") lists `TT$M_REMOTE` explicitly as one of only three
+start-up attributes `PTD$CREATE` can **never** set, with no later-`$QIO` workaround
+either (unlike most of the others in that list, which *can* be changed after creation
+via `SET MODE`/`$QIO` - `TT$M_REMOTE`, `TT$M_MODEM`, and `TT2$M_DCL_MAILBX` are
+flatly "cannot be changed," full stop). This is a documented, intentional VMS
+restriction, not a privilege gap this project's `SYSPRV`/`CMKRNL`-carrying listener
+could route around (matching section 39's own failed `IO$_SETCHAR` attempts, which all
+returned `SS$_BADPARAM`). **A `PTD$CREATE`-made pseudo-terminal can never present
+itself as a genuine remote/network terminal to the rest of VMS** - and if `DCL`'s or
+`LOGINOUT`'s own internal logic for delivering an interactive prompt depends on that
+bit (plausible, unconfirmed), then the entire "run real `LOGINOUT.EXE` with
+`PRC$M_INTER` over our own pty" approach may be structurally unfixable on this
+platform, independent of anything this port's own code does. `TCPIP$INETACP` almost
+certainly uses a privileged, non-public mechanism for *its* ptys that simply isn't
+exposed to ordinary (even fully-privileged) `PTD$CREATE`/`SYS$CREPRC` callers.
+
+**`SUBMIT/USER` - the forum-consensus "officially supported" way to run a process as a
+genuinely different user (full identity: UIC, quotas, login directory, username, not
+just file-access rights) - almost certainly doesn't fit this port's architecture
+either, even if revisited.** A batch job's "terminal" is a fixed log file, not an
+arbitrary device; there is no documented way to redirect a batch job's `SYS$INPUT`/
+`SYS$OUTPUT` to this port's pty for genuine two-way interactive use, which is the whole
+point of this port. Not tested live (no need to, given the architectural mismatch is
+clear from documentation alone) - noted here so it isn't picked up again as an
+unexplored lead without this caveat.
+
+### Where this leaves the project
+
+No new working fix found this session (deliberately - this was research-only, per
+Charles's request, after section 44's crash). The honest state of the UIC bug:
+
+- **Every mechanism this project has tried or researched for giving a `$CREPRC`'d
+  process a different, correct UIC either doesn't exist on this VAX/VMS-7.3 build
+  (`PRC$M_IMPERSONATE`, `$ACM`), doesn't actually take effect
+  (`SYS$PERSONA_ASSUME`, explicit `uic=` to `DCL.EXE`), crashes the system (direct
+  `PCB$L_UIC` kernel patch), or appears architecturally incompatible with this port's
+  pty-based interactive design (`SUBMIT/USER`, and very likely `LOGINOUT.EXE` +
+  `PRC$M_INTER` too, once `TT$M_REMOTE`'s permanent unavailability is taken into
+  account).**
+- The one mechanism *known* to correctly switch identity on VMS (`LOGINOUT.EXE`'s own
+  internal `SYSUAF` lookup, triggered by `PRC$M_INTER`) has never actually been
+  observed succeeding or failing at the UIC step specifically - it's always been
+  masked by the unrelated-but-equally-fatal `$`-prompt stall first. If `TT$M_REMOTE`
+  really is the stall's cause, fixing the UIC bug this way is not possible without
+  finding whatever privileged, non-public mechanism `TCPIP$INETACP` itself uses -
+  genuinely unknown, possibly undiscoverable without VMS kernel source or DEC-internal
+  documentation this project doesn't have access to.
+- This is a real, unresolved, security-relevant limitation of this port on this
+  specific VMS 7.3 VAX build. It should be documented as a known issue rather than
+  silently worked around, if the project moves forward without a fix.
+
+## 46. Phase 3: BREAKTHROUGH - confirmed the real UIC fix exists and works,
+    independent of the unrelated "$" stall (2026-12-10)
+
+Charles pushed back directly on section 45's conclusion ("this is definitely
+something people did legitimately on VMS 7.3 VAX - are we missing a pattern?").
+Correctly so. Two more dead ends were confirmed first (both now closed for good,
+not just "need more setup" as earlier guesses had it):
+
+- **`PRC$M_NETWRK` requires `IMPERSONATE` privilege** (System Services Reference) -
+  checked this VAX's complete, real privilege bit list (`PRVDEF.H`, all 39 bits,
+  `PRV$V_CMKRNL`=0 through `PRV$V_SECURITY`=38): **no `IMPERSONATE` privilege exists
+  on this system at all.** This fully explains section 40's "no output at all" result
+  for `PRC$M_NETWRK` - it's not missing setup, the privilege check itself can't pass.
+- Telnet's own server-side pty is a **`VTAn:`** device (disconnectable terminal,
+  `TTDRIVER` reconfigured by UCX's own kernel-mode network terminal driver), not an
+  `FTAn:` device like `PTD$CREATE` makes. That's a fundamentally different,
+  privileged, driver-level mechanism - not a flag this port forgot to pass. Matching
+  `TT$M_REMOTE`/`DEV$M_RTT` exactly would mean writing a VMS device driver, genuinely
+  out of scope.
+
+**But those are a separate problem from the UIC bug, and conflating them was the
+actual mistake.** HPE forum research (section 45) already suggested `LOGINOUT.EXE`
+with `PRC$M_INTER` does a real, `SYSUAF`-driven identity switch once it has a
+username - independent of whatever breaks `$`-prompt delivery afterward (section 40).
+This project had never actually checked, because the `$` stall always happened first
+and looked like total failure.
+
+**Built `probes_pty/pty_probe7.c`** (standalone, no dropbear code, same shape as
+`pty_probe6.c`) to test this directly: real `SYS$CREPRC(LOGINOUT.EXE, PRC$M_DETACH |
+PRC$M_INTER, uic=0)`, a real interactive `Username:`/`Password:` dialog against
+`TESTSSH` (with section 37's "Bug A" pre-staging fix - send username+password
+together before `LOGINOUT`'s password read is even issued, otherwise it's an instant
+"User authorization failure" exactly like every pre-section-37 test), then - instead
+of waiting for the `$` that section 40 already proved never arrives - check the
+**child process's own `JPI$_UIC`/`JPI$_USERNAME` directly via `LIB$GETJPI`** from the
+probe itself, 15 seconds after sending the password. No kernel-mode code anywhere in
+this probe - `LIB$GETJPI`, `SYS$CREPRC`, `PTD$CREATE`/`READ`/`WRITE` only, all
+already-proven-safe, ordinary system services.
+
+**Result, on the real VAX, this session:**
+```
+*** IDENTITY CHECK: child pid=%X0000021B LIB$GETJPI(UIC) status=%X00000001
+    uic=%X00C00001 LIB$GETJPI(USERNAME) status=%X00000001 username=[TESTSSH     ] ***
+```
+`%X00C00001` is `TESTSSH`'s real UIC (group 0300 octal, member 1 - confirmed via
+`AUTHORIZE` back in section 28's account setup), not `SYSTEM`'s (`%X00010004`). **The
+child process genuinely, verifiably has the authenticated user's real identity** - the
+exact security property this entire investigation (sections 40-46) has been looking
+for. This is the first time it's been directly confirmed working, anywhere in this
+project's history.
+
+### What this actually means
+
+- **The UIC bug has a real, working fix: `SYS$CREPRC(LOGINOUT.EXE, PRC$M_DETACH |
+  PRC$M_INTER, uic=0)`**, with the real username/password (already validated by
+  dropbear's own SSH auth) pre-staged into the pty's type-ahead buffer before
+  `LOGINOUT` issues its reads - same mechanism every real VMS network daemon uses, now
+  confirmed to work on this specific VAX/VMS-7.3 build.
+- **This is a different, and separable, problem from the `$`-prompt-never-arrives
+  stall** (section 40). That stall is still unsolved and still looks tied to a
+  privileged, driver-level mechanism (`VTAn:` devices) this port's unprivileged
+  `PTD$CREATE`-based pty can't replicate (section 45) - but it no longer has to be
+  solved to get the *security* fix: the identity switch itself works and can be
+  checked/confirmed independent of whether the pty ever shows usable output
+  afterward.
+- **Not yet solved: turning this into something dropbear can actually use for a real
+  session.** This probe deliberately stops right after confirming the UIC, the same
+  way `LOGINOUT`'s own session is then abandoned to the known `$` stall. Making this
+  useful needs either (a) solving the `$` stall for real (the harder, possibly
+  out-of-scope driver-level problem), or (b) finding some other way to get usable
+  interactive output out of a `LOGINOUT`-authenticated, correctly-UIC'd session
+  despite it - neither attempted yet.
+
+This is real, verified progress on the actual security bug, achieved by not
+conflating it with the unrelated display bug - exactly the correction Charles pushed
+for. Next step (not yet started, needs a decision): figure out how to carry a real,
+usable interactive session through from here, given the `$` stall is still there.
+
+## 47. Phase 3: comparison test against FTP, and a thorough VTAn: investigation -
+confirmed a dead end, with a solid reason this time (2026-12-04/05)
+
+Two follow-ups to section 46, both requested directly: (1) what UIC does this VAX's
+*own* FTP server use, as a sanity check against something already known-working;
+(2) evaluate a pasted external guide claiming `VTAn:` virtual terminals could be used
+to build a background daemon on VMS 7.3, in case it offered a way around the `$`
+stall (since real Telnet sessions use `VTAn:`, not `FTAn:`).
+
+### FTP comparison - confirms the UIC fix matches VMS's own standard behavior
+
+Held a live FTP session open as `TESTSSH` (`ftp_hold.py`, a throwaway script) while
+scanning live processes on the VAX (`FINDFTP.COM`, a DCL loop using `F$PID`/`F$GETJPI`
+to find the dynamically-named `TCPIP$FTPC0000x` subprocess and `SHOW PROCESS` it).
+**Result:** `User Identifier: [TESTSSH]` - VMS's own FTP server correctly runs the
+session as the real authenticated account, never a privileged one. This is exactly
+the property section 46's fix restores for SSH, confirming that fix brings this port
+in line with how every other real VMS network service already behaves - not a new or
+unusual thing to want.
+
+### The VTA0: guide - one real fact, two refuted claims, and then a dead end
+
+Verified against the pasted guide, in order:
+
+- **`SYSGEN CONNECT VTA0/NOADAPTER/DRIVER=TTDRIVER` is real, documented DCL syntax**
+  (confirmed via live `HELP CONNECT`/`HELP CONNECT EXAMPLES`, `/DRIVER=` as a valid
+  abbreviation) and genuinely creates a `VTA0:` device (`SHOW DEVICE VTA` went from
+  nonexistent to present).
+- **False:** the guide's claim that `SYS$ASSIGN("VTA0:")` auto-clones a new unit
+  (e.g. `VTA12:`). Tested directly (`vta_probe1.c`): it just assigns a channel to
+  `VTA0:` itself (`SYS$GETDVIW` returns `_VTA0:`). No cloning happens.
+- **The device stays permanently Offline.** `vta_probe1.c` also checked
+  `DEV$M_RTT` (the "remote terminal" characteristic bit that distinguishes a real
+  network pty) directly on this freshly-created `VTA0:` - clear, same as our own
+  `FTA` pty. Then confirmed via plain DCL: `SHOW DEVICE VTA0` reports "is offline"
+  outright, and nothing in ordinary DCL can change that - `SET DEVICE/ONLINE` isn't a
+  valid qualifier at all, and `SET DEVICE/AVAILABLE` returns `%SET-E-INVDEV` ("device
+  is invalid for requested operation").
+- **Built `vta_probe2.c`** to settle the remaining open question properly rather than
+  stop at the DCL level: with our own process holding a `SYS$ASSIGN` channel on
+  `VTA0:`, `SYS$CREPRC(LOGINOUT.EXE, PRC$M_DETACH|PRC$M_INTER)` pointed its
+  `SYS$INPUT`/`OUTPUT`/`ERROR` at the same device name - both calls **succeeded** (no
+  exclusive-access conflict between the two processes sharing the device name).
+  But every actual `SYS$QIOW` read/write against it failed immediately with
+  `%SYSTEM-F-DEVOFFLINE` - the device being offline is the real, total blocker, not a
+  sharing/access-mode problem.
+
+### Web research: why, and the real answer to "what does telnet's server side use"
+
+Rather than stop at "doesn't work," researched *why*, with a particular focus on what
+mechanism OpenVMS's own TCP/IP Services telnet server actually uses server-side -
+since that's the real-world precedent this port should be imitating if anything is.
+
+**Found:** TCP/IP Services' telnet server uses neither `VTAn:` nor `FTAn:` at all -
+it has its own dedicated kernel driver, **TNDRIVER**, creating **`TNAx:`** devices
+that speak the Telnet/NVT wire protocol directly at the driver level
+(`IO$_TTY_PORT`/`IO$M_TN_STARTUP` subfunctions). That's protocol-specific plumbing
+for Telnet's own escape sequences, not a general-purpose pseudo-terminal mechanism,
+and not applicable to SSH (a completely different wire protocol) even if it were
+reusable.
+
+**Found the real answer on `VTAn:` itself**, from an HPE community thread
+([Pseudo-terminal to virtual-terminal mapping](https://community.hpe.com/t5/operating-system-openvms/pseudo-terminal-to-virtual-terminal-mapping/m-p/5185512/highlight/true))
+where someone had this project's *exact* problem - feed a `$CREPRC`'d process
+credentials without a human typing a password - and was told directly by two senior
+VMS contributors (Hoff, John Gillings):
+
+> "FT devices do not necessarily have associated virtual terminal VT devices...
+> AFAIK, you don't need to look at the VT stuff here. You create the FT device,
+> connect the new DCL process to it via SYS$INPUT and SYS$OUTPUT, and then start
+> slamming I/O at the FT via the OpenVMS ptd$ pseudo-terminal device calls."
+
+The thread's own resolution confirms it worked: "there is no need to worry about the
+VT at all." A `VTAn:` is a one-directional overlay that LAT, DECnet, or a real
+physical terminal line creates *on top of* an existing `FTAn:` or physical device
+(`GETDVI(TT_PHYDEVNAM)` on a VT returns its underlying FT) - never created or
+activated standalone, and never from user mode. This exactly explains the
+`DEVOFFLINE` result above: there is no DCL command or ordinary system service that
+brings a bare `SYSGEN CONNECT`-created `VTAn:` online, because nothing is actually
+supposed to.
+
+### Where this leaves the project
+
+- **`VTAn:` is now a closed investigation, for a sourced architectural reason, not
+  just an empirical one.** This project's existing `PTD$CREATE`/`FTAn:` pty mechanism
+  (sections 13-17) is confirmed, independently, as the standard VMS idiom for exactly
+  this use case - nothing to replace it with.
+- **The FTP comparison confirms the goal is right:** section 46's UIC fix brings this
+  port's identity handling in line with how VMS's own standard network services
+  already behave, not a novel or unusual thing to build.
+- **Both of this session's open threads are unchanged:** the UIC fix from section 46
+  is real and ready to integrate into `vms_pty.c`/`SYS$CREPRC`'s actual call site; the
+  `$`-prompt stall (section 40) remains unsolved and is now confirmed to need a
+  different kind of fix than "borrow a different device class" - that avenue is shut.
+
+## 48. Phase 3: checked what integrating section 46's UIC fix would actually cost,
+found it's a regression as-is, re-investigated the `$` stall and rediscovered (then
+corrected) an already-closed lead, ruled out quota exhaustion (2026-12-10)
+
+Started to wire section 46's confirmed UIC fix (`LOGINOUT.EXE` + `PRC$M_INTER`, real
+pre-staged credentials) into `vms_pty.c`'s actual `SYS$CREPRC` call site, in place of
+the current `vms_authenticate()` + direct `DCL.EXE` spawn (sections 41-44). Before
+touching the real call path, worked through what that swap would actually cost:
+
+**It's a straight regression today, not a fix.** The current production code
+(`vms_pty_spawn_dcl()`) deliberately avoids `LOGINOUT.EXE` and `PRC$M_INTER` entirely -
+that's *why* sessions work (sections 41-44). Section 46's mechanism gets the correct
+UIC precisely by using `LOGINOUT.EXE` + `PRC$M_INTER`, which section 40 already
+confirmed is the one combination whose `$` prompt never arrives. Swapping it in now
+would fix the UIC and break every session. Flagged this to Charles rather than make the
+swap; decision was to investigate the stall further first rather than accept the
+trade either way.
+
+### Re-investigating the stall for the real-credential-dialog path specifically
+
+Built `pty_probe8.c` (`pty_probe7.c`, but stays alive after confirming the UIC instead
+of exiting, so a parallel DCL session can inspect the stalled child live). Ran it via
+`SPAWN/NOWAIT`, caught the child (`TESTSSH`, real UIC) in `SHOW SYSTEM` while stalled:
+state `LEF` (genuinely blocked, not a busy-loop - a real, different signature from the
+section 24/35 kernel busy-loop bugs found elsewhere in this project), `Images
+activated: 1` (DCL's image never finishes activating). Used `ANALYZE/SYSTEM` to inspect
+it directly: channel `0040` on the pty's slave device shows `Busy`, with a pending IRP
+(`FUNC=C000`, decoding to `IO$_NOP`) parked on event flag 29.
+
+**This looked like a new, concrete lead - it wasn't.** Re-reading section 39 more
+carefully (after, not before, spending real effort on this) found it had already
+caught this *exact* IRP signature (`FUNC=C000`, same status, same `"nop
+bufio,func,termio"` decode) two sessions ago, and compared it byte-for-byte against a
+real **working** telnet session held open at a live `$` prompt - identical in both
+cases. It's normal idle-terminal plumbing, not a sign of a stall, in either the
+working or broken case. This session's SDA work reconfirmed that, nothing more - a
+real instance of redoing already-closed research by not rereading closely enough
+first, worth recording so it isn't repeated a third time.
+
+### One genuinely new negative result: quota exhaustion ruled out
+
+While investigating, `SHOW PROCESS/ID=<pid>/ALL` on the stalled child showed `Direct
+I/O limit: 100`/`Buffered I/O limit: 100`, both essentially exhausted (100/100,
+99/100) - `TESTSSH`'s own deliberately tight test-account quotas (`DIOLM`/`BIOLM`,
+both authorized at only 10, raised to a 100 floor by system `PQL` minimums) looked
+like a plausible independent cause worth ruling out, since it hadn't been tested in
+earlier sessions. Raised `TESTSSH`'s `DIOLM`/`BIOLM` to 2000 (temporarily, via
+`AUTHORIZE`, a quota field - not a password, no exception needed) and reran: the real
+I/O counts settled at a tiny 3 direct/37 buffered, nowhere near either the old or new
+limit, and the process hung identically regardless. **Quota exhaustion is not a cause
+of this stall** - the earlier "100/100" reading was just the low quota's own ceiling
+being hit as a side effect of the same underlying stall, not an independent trigger.
+Reverted `TESTSSH`'s quotas back to 10/10 afterward.
+
+### Where this leaves the project
+
+- **Confirms, rather than breaks new ground on, section 40's conclusion.** `PRC$M_INTER`
+  is still the single, cleanly-isolated root cause of the `$` stall, and it's still the
+  only known way to get `LOGINOUT`'s real credential dialog. Every fix attempted for the
+  UIC side (sections 41-44) and every angle tried on the stall side (sections 35-40,
+  this section) converges on the same place: this port cannot currently get both a real
+  authenticated identity switch and a working post-login prompt from the same
+  `SYS$CREPRC` call.
+  - Direct `$QIO`/SDA probing of the stuck mechanism itself (sections 35-40, this
+    section) is now genuinely exhausted - re-running the same kind of SDA inspection a
+    third time is not expected to find anything new.
+- **Not yet integrated:** section 46's UIC fix is still sitting outside `vms_pty.c`'s
+  real call path, correctly, pending a way to avoid the regression above.
+- **Next direction (per Charles's decision, not yet started):** research what
+  `TCPIP$INETACP` (UCX's own privileged login path for telnet/FTP, confirmed in
+  section 47 to get the UIC right) does internally that this port's unprivileged
+  `SYS$CREPRC` usage can't replicate - flagged as "genuinely unexplored" back in
+  section 39 and never actually investigated since. This is a different kind of
+  research (VMS internals/documentation, not more live SDA probing of this port's own
+  pty) and may itself dead-end without access to internals documentation or source this
+  project doesn't have.
+
+## 49. Phase 3: researched and tested the `TCPIP$INETACP` lead - a specific,
+testable hypothesis, empirically refuted, pointing at a real VAX-vs-later-VMS gap
+(2026-12-10)
+
+Followed section 48's "next direction" with real web research (`TCPIP$INETACP`
+internals, privileged UIC-setting mechanisms). `TCPIP$INETACP` itself is closed-source
+VSI/HP code - no internals documentation found beyond externally-observable behavior
+("takes on a user's persona at remote login time", same pattern as DECnet's network
+ACP). That specific question is a genuine, confirmed dead end - not publicly
+documented at the needed level.
+
+**But the research surfaced one concrete, testable, previously-untried claim**: the
+System Services Reference Manual documents that `SYS$CREPRC`'s own `uic` argument
+(silently ignored in every test across sections 40-44) is honored for a calling
+process that currently holds `CMKRNL` or `IMPERSONATE` privilege *actively enabled*
+(not just authorized) at the moment of the call - something no earlier test had
+explicitly verified/forced via `SYS$SETPRV` first.
+
+**Tested directly (`pty_probe9.c`): refuted.** Forced `CMKRNL` on via `SYS$SETPRV`
+immediately before `SYS$CREPRC(DCL.EXE, uic=TESTSSH's real UIC, PRC$M_DETACH)` (no
+`LOGINOUT`, no `PRC$M_INTER` - the exact combination section 40 already confirmed
+gives a working, non-stalled session). Result: a **fully working session end to end**
+- real `$` prompt arrived, `LOGOUT` completed cleanly with full accounting info - but
+`LIB$GETJPI(JPI$_UIC)` on the live child still read `%X00010004` (`SYSTEM`), not
+TESTSSH's `%X00C00001`. The explicit UIC was still ignored.
+
+**A revealing detail explains why, and rules out the "CMKRNL" half of the hypothesis
+cleanly**: `SYS$SETPRV`'s own `prvadr` output (the *previous* privilege mask, before
+this probe's call) came back as `%XFFFFFFFF,%XFFFFFFFF` - **every privilege, including
+`CMKRNL`, was already active** on the calling process before this probe ever ran.
+Every test in this project's history runs via `vaxctl`'s interactive `SYSTEM` session,
+which has full default privilege already - `CMKRNL` was never the missing ingredient,
+in this test or any earlier one. That leaves `IMPERSONATE` specifically as the
+documented requirement - and section 46 already confirmed, via a direct `SEARCH` of
+the real `PRVDEF.H`, that `IMPERSONATE` does not exist anywhere in this VAX's full
+39-bit privilege list.
+
+### Where this leaves the project
+
+This connects three separate failures across this investigation into one coherent
+explanation: `$ACM`/ACME (section 41, confirmed Alpha/Itanium/x86-64-only),
+`SYS$PERSONA_ASSUME` (section 44, succeeds but never changes the live UIC), and now
+`SYS$CREPRC`'s privileged explicit-`uic` path (this section) all depend on the same
+missing ingredient - `IMPERSONATE` privilege - which most likely simply doesn't exist
+on VAX VMS at all (plausibly an Alpha-and-later-only addition, consistent with ACME's
+own confirmed platform restriction). This looks like a genuine VAX-era architectural
+gap, not a bug in this port's own code, and not something any amount of further
+testing from user mode on this specific VAX can work around.
+
+**This is now a real design decision, not a research question.** Every
+publicly-documented, user-mode-accessible mechanism for combining a correct UIC with a
+working interactive session has been tried and has failed, for reasons that now trace
+back to one consistent, structural cause. What's left, not yet decided:
+- Accept today's working-but-wrong-UIC behavior as this port's shipped state on VAX,
+  documenting the gap honestly (e.g. in `USAGE.md`/a security note) rather than
+  continuing to search for a fix that may not exist on this platform.
+- Pursue `TCPIP$INETACP`'s actual mechanism anyway, accepting it may require either
+  VMS internals access this project doesn't have, or a privileged kernel-mode
+  approach - a materially different, higher-risk kind of work than anything tried so
+  far, given section 44's kernel-mode `PCB$L_UIC` patch already crashed the VAX once.
+- Something else Charles has in mind.
+
+**Charles's decision**: this bug is a hard blocker, not an acceptable shipped gap -
+"this port is functionally useless if it cannot create a working session running in
+the context of the target user... either we find a path to success which we know
+other developers did back in the day, or we abandon this port all together." Directed
+to research privileged alternatives specifically, treating this as the one remaining
+make-or-break question for the whole project.
+
+## 50. Phase 3: found and fixed a real bug in tonight's own section-49 test (wrong
+`SYS$CREPRC` calling convention), re-ran it correctly - same negative result, now
+backed by three independent confirmations (2026-12-10/11)
+
+Before taking section 49's "CMKRNL doesn't help" result as real, compared
+`pty_probe9.c`'s `SYS$CREPRC` declaration against `vms_pty.c`'s own (already-fixed,
+see that file's lines 74-88 and its own detailed comment on this exact bug): every
+probe written tonight (`pty_probe7/8/9.c`) copied an old, **wrong 12-argument**
+prototype (missing `mbxunt`/`node`, with `baspri`/`uic` in the wrong order) from
+probes that predate that fix. Extracted the real, authoritative 14-argument order
+directly from this VAX's own `SYS$LIBRARY:STARLET.MLB` `$CREPRCDEF` module tonight
+(`pidadr,image,input,output,error,prvadr,quota,prcnam,BASPRI,UIC,mbxunt,stsflg,
+itmlst,node`) - confirms `vms_pty.c`'s existing prototype is correct, and confirms
+`pty_probe9.c`'s call had silently put its `TESTSSH_UIC` value into the **`baspri`**
+(priority) slot instead, while the real `uic` slot received `0` (inherit) - section
+49's probe never actually tested an explicit UIC override at all.
+
+**Rebuilt with the corrected prototype (`pty_probe10.c`) and re-ran the identical
+test: same result.** Real `$` prompt, clean `LOGOUT`, but `LIB$GETJPI(JPI$_UIC)` on
+the live child still read `SYSTEM`'s UIC (`%X00010004`), not TESTSSH's
+(`%X00C00001`), even with the explicit UIC now landing in the genuinely correct
+argument slot and `CMKRNL` still confirmed actively enabled via `SYS$SETPRV`.
+
+This is a real, if modest, result: it independently reconfirms `vms_pty.c`'s own
+section-44 finding (which already used the correct calling convention) a second way,
+closing the one piece of doubt tonight's declaration bug had opened. The explicit-UIC
+path really is dead on this VAX, under every calling convention and privilege
+combination tried so far - not an artifact of a C prototype mistake. `IMPERSONATE`'s
+absence from this VAX's `PRVDEF.H` remains the most likely structural explanation.
+
+Checked `$LGIDEF` (OpenVMS message/condition codes for `LOGINOUT`'s own facility,
+211) directly from `STARLET.MLB` while looking for a possible "network login info
+block" structure for `PRC$M_NETWRK` - it's just status codes, nothing structural.
+
+### Where this leaves the project
+
+Per Charles's decision above, this is now the project's central open question, not a
+side investigation. Dispatched dedicated research (not yet returned) into the real,
+VAX-era mechanism OpenVMS's own network ACPs use - prioritizing DECnet's `NET$ACP`/
+network-object mechanism (a mature, VAX-native, pre-Alpha precedent solving the exact
+same "incoming network connection runs as the real remote identity" problem, via
+DECnet's own access-control/proxy system rather than `IMPERSONATE`), `PRC$M_NETWRK`'s
+actual required setup, and VAX-era VMS internals literature (Goldenberg's "VAX/VMS
+Internals and Data Structures" and its descendants) on what kernel-level mechanism a
+privileged ACP legitimately uses to set a process's real identity.
+
+## 51. Phase 3: research returned a concrete, cheap lead (DETACH privilege); tested
+it, refuted it too - all privilege-flag avenues now exhausted; pivoted to the one
+externally-proven mechanism (a real kernel-mode port driver), per Charles's explicit
+decision that this bug is a hard blocker for the whole project (2026-12-11)
+
+The dispatched research (section 50) returned a genuinely concrete, cheap lead:
+`IMPERSONATE` was renamed from an older privilege called **`DETACH`** (VSI OpenVMS
+Wiki, confirmed: "The IMPERSONATE privilege was formerly called the DETACH
+privilege"), confirmed present in this VAX's own `PRVDEF.H` as `PRV$V_DETACH` (bit 5,
+`PRV$M_DETACH=32`) - a real privilege bit, distinct from the unrelated
+`PRC$M_DETACH` *process-creation flag* this project already uses everywhere. Every
+test so far (sections 44, 48-50) had only ever checked/forced `CMKRNL`, never this
+specific bit.
+
+**Tested directly (`pty_probe11.c`): also refuted.** Forced `CMKRNL|DETACH` via
+`SYS$SETPRV` immediately before the same corrected-14-argument
+`SYS$CREPRC(DCL.EXE, uic=TESTSSH's real UIC, PRC$M_DETACH)` call as section 50's
+`pty_probe10.c`. Same outcome: real `$` prompt, clean `LOGOUT`, but
+`LIB$GETJPI(JPI$_UIC)` still read `SYSTEM`'s UIC. `SYS$SETPRV`'s own previous-mask
+output again came back `%XFFFFFFFF,%XFFFFFFFF` - `DETACH`, like `CMKRNL`, was already
+active in every test tonight (this project's testing always runs as `SYSTEM`, which
+has full default privilege). **This closes the privilege-flag avenue completely: four
+independent tests (wrong/right calling convention x `CMKRNL` alone/`CMKRNL`+`DETACH`)
+all agree `SYS$CREPRC`'s explicit `uic` argument does not work for `DCL.EXE` on this
+VAX, under any privilege combination tried.**
+
+The same research also confirmed (via VSI's TCP/IP Services SPD and the independent
+third-party MultiNet product's own SPD, both direct quotes) that OpenVMS's real
+Telnet/FTP servers use a genuine **kernel-mode port driver sitting underneath
+`TTDRIVER`** (VMS's standard terminal class driver) - not the public, unprivileged
+`PTD$CREATE` interface this project uses. MultiNet being independently built (not
+DEC/VSI internal code) confirms this is achievable by a third-party developer, not
+something requiring VSI-internal access.
+
+**Charles's decision, given this is now a confirmed hard blocker**: commit to the
+kernel-driver path. This reframes the whole problem usefully: `LOGINOUT.EXE` +
+`PRC$M_INTER` already gets the UIC *right* (section 46) - the stall is isolated
+specifically to that flag combined with a `PTD$`-created pty. The working theory
+going forward is that a real `TTDRIVER`-class device (as opposed to a
+`PTD$`/`FTDRIVER` pseudo-device) simply won't have whatever gap causes that stall,
+meaning the fix is a better pty, not a different UIC mechanism - the UIC mechanism
+already works.
+
+### Where this leaves the project
+
+This is now a materially larger undertaking than anything else in this project:
+real MACRO-32 kernel driver development and `SYSGEN LOAD`, not a `SYS$CMKRNL`-called
+routine like the existing JIB-username patch. Dispatched research (not yet returned)
+into the real port/class driver architecture under `TTDRIVER`, whether `FTDRIVER`
+(the driver behind `PTD$`) is itself already a port driver under `TTDRIVER` with a
+fixable gap (much smaller task) or a fully separate implementation (confirms a new
+driver is needed), and whether any adaptable third-party example exists, before
+writing any kernel code.
+
+## 52. The "new kernel driver" premise refuted by DEC's own architecture docs;
+UCB/device-state comparison completed and also conclusively refuted; the
+`$`-prompt stall is not a device-level problem at all (2026-12-11)
+
+The dispatched research came back with a direct correction to section 51's
+direction, sourced from DEC's own 1988/1994 **VMS Device Support Manual**, Chapter
+17 ("Terminal Class and Port Drivers"). It states outright that a reason to write a
+new terminal **port driver** is "to provide a pseudoterminal" - meaning `PTD$`/
+`FTDRIVER` *already is* a conforming `TTDRIVER` port driver, built with the same DPT/
+port-vector-table/`CLASS_UNIT_INIT` structure as any serial-line driver. **There is
+no separate, more-privileged "real kernel driver" tier that MultiNet/TCP-IP Services
+occupy and `PTD$` does not** - writing a brand-new port driver from scratch would
+just reimplement `FTDRIVER`'s own architecture, bugs included, in untested MACRO-32,
+for no structural gain, at real crash risk (cf. section 44). **Kernel-driver path:
+abandoned**, on the evidence, not on a hunch.
+
+That reframed the problem usefully: the `$`-stall and the UIC-switch bug are
+separate. UIC-switching is dead (four confirmations, section 51) but not needed as a
+new mechanism, since `LOGINOUT.EXE`'s own normal privileged path already does it
+correctly (section 46) - the only remaining question is why combining that with a
+`PTD$`-created pty hangs. The research's own suggested next cheap step: compare
+live dataset/carrier-signal UCB state between a stalled session and a real working
+one via SDA, since pseudoterminals differ from real hardware lines in exactly that
+area.
+
+**Before running it, had to fix a real, mundane blocker: `TESTSSH`'s account had
+expired at midnight** (`Expiration: 11-DEC-2026 00:00`, crossed when the date
+advanced to 2026-12-11 mid-session) - this silently broke both the new telnet test
+and a fresh `pty_probe8` run (`"Your account has expired"` / login never reaching
+`SYS$CREPRC` at all). Fixed via `AUTHORIZE MODIFY TESTSSH/EXPIRATION=31-DEC-2030`
+(a date field, the same established non-sensitive-field exception as the earlier
+`DIOLM`/`BIOLM` quota edits - no password touched). Also hit, and fixed the same
+way, `TESTSSH`'s `Maxjobs: 1` blocking a second simultaneous login needed for the
+side-by-side comparison - raised to 4 for the duration of testing.
+
+**The actual comparison, done three ways:**
+
+1. Held a real stalled `LOGINOUT.EXE`+`PRC$M_INTER` session (`pty_probe8.c`,
+   device `FTA11:`) open alongside a genuine working telnet login (raw-socket
+   script, held open after reaching a real `$`), and diffed their UCB dumps via
+   SDA (`SHOW DEVICE`). Found a real, previously-unexamined difference: **`DEVSTS`
+   (`UCB$W_DEVSTS`, offset 124) was `0001` on the working telnet session's `TNA4:`
+   device, `0000` on the stalled `FTA11:` pty** - a field distinct from the
+   `TT_CHAR`/`TT2_CHAR` characteristics longwords section 39 already checked and
+   ruled out. Extracted the real field name/offset from this VAX's own
+   `SYS$LIBRARY:LIB.MLB` (`$UCBDEF`/`$TTYUCBDEF`/`$FTUCBDEF` - a new library,
+   distinct from `STARLET.MLB` used for every earlier extraction this project has
+   done). For terminal-class devices this generic word's bit 0 isn't given a
+   TT-specific name (`TT_TIMO`/`TT_NOTIF`/`TT_HANGUP` start at bit 1); it falls back
+   to the generic `UCB$V_JOB` meaning ("device currently attached to a job").
+2. To tell whether that was a real signal or just a symptom of the stall itself,
+   checked the SAME field on a session that is **already known to work** -
+   `pty_probe12.c` (copy of `pty_probe11.c`'s DCL-direct-spawn, no `LOGINOUT`, no
+   `PRC$M_INTER`, confirmed reaching a real `$` prompt), modified to hold open for
+   90s after reaching `$` (via a `g_hold_until` check in the existing `select()`
+   poll loop, not a blocking `sleep()` inside the AST handler, which risks
+   deadlocking VMS AST delivery) so SDA could inspect it live.
+3. **Result: `FTA13:` (this known-working session's own pty) also showed
+   `DEVSTS=0000`, `nnm` (not `rtt`), `DEVDEPEND=180012B0` - byte-for-byte identical
+   to the broken session's device state, NOT the working telnet session's.**
+
+**This conclusively refutes the entire device/UCB-state theory.** A session that
+reaches a real `$` prompt and one that stalls forever have *identical* pty device
+state by every field checked so far (characteristics words, `DEVSTS`, the `IO$_NOP`
+IRP from section 39). The `DEVSTS`/`RTT` differences from the telnet comparison are
+just an inherent, irrelevant byproduct of `PTD$`/`FTDRIVER` devices vs. real
+`TNDRIVER` ones - not something that gates whether DCL prints its prompt. **The
+stall is not a device-level problem at all** - it must be in process/image-level
+behaviour specific to the `LOGINOUT.EXE` dialog combined with `PRC$M_INTER`, not
+anything inspectable on the pty's own UCB.
+
+### Where this leaves the project
+
+Every concrete, testable avenue this project has found - privilege flags (section
+51, four confirmations), device/UCB state (this section, three independent
+comparisons), a from-scratch kernel driver (refuted by DEC's own docs), and the
+`PTD$`-consumer precedent search (section 33) - has been run to ground. What
+remains untested is process-level: comparing `LOGINOUT.EXE`'s own behaviour (not
+the pty device) between a `PRC$M_INTER`-spawned child and a `PRC$M_DETACH`-only
+one, e.g. via `SHOW PROCESS/PRIVILEGE`/`QUOTA`, `$GETJPI` items for
+job/accounting/terminal-fallback state, or single-stepping `LOGINOUT` itself if
+possible - rather than anything about the terminal it's attached to.
+
+## 53. Pursued the process-level angle; found the real location of the stall:
+`LOGINOUT.EXE` itself never finishes and never hands off to `DCL.EXE` at all
+(2026-12-11)
+
+Section 48 had noted, in passing, that a stalled child showed `Images activated: 1`
+and moved on without following up. Built `pty_probe13.c` (`pty_probe8.c`, extended
+with a new `check_child_image_state()` that polls the stalled child's own
+`JPI$_IMAGECOUNT`/`JPI$_IMAGNAME`/`JPI$_STATE`/`JPI$_STS`/`JPI$_TERMINAL` every 20s
+during the hold, via `LIB$GETJPI` - real item codes extracted from this VAX's own
+`SYS$LIBRARY:STARLET.MLB` `$JPIDEF` module, not guessed) to follow that thread
+properly.
+
+**Result, polled at t+15s/35s/55s/75s after the identity check (full credential
+dialog already completed - welcome banner and last-login lines both printed):**
+```
+IMAGE STATE: imagecount=1  (identical at all four checks, 60s apart)
+imagname=[]  state=%X0000000C  sts=%X02040001  terminal=[FTA14:]
+```
+**`imagecount` never advances past 1, for a full minute of wall-clock time, with
+zero change in any field.** On OpenVMS, a process's image count increments each
+time a new image is activated - LOGINOUT.EXE itself is counted as image 1 at
+process creation. If the process had gotten as far as invoking DCL.EXE as the
+login CLI (a real image activation, exactly like `vms_pty_spawn_dcl()`'s own
+direct-DCL path does), this would read 2. **It never does.** Combined with
+`imagname` coming back empty (status success, zero length) rather than
+`"LOGINOUT"`, this means: **the stalled child is still genuinely inside
+`LOGINOUT.EXE`'s own code, after it has finished authenticating and printing the
+banner, but before it ever reaches the step that invokes the CLI.** This is not a
+DCL problem, not a prompt-display problem, and (per section 52) not a pty/UCB
+device-state problem - it is a `LOGINOUT`-internal stall, at a specific, narrow
+point in its own login-completion sequence, now identified for the first time in
+this entire investigation (sections 27-52 all implicitly assumed DCL was the thing
+failing to print its prompt).
+
+### Where this leaves the project
+
+This reopens the problem in a genuinely more tractable place than anything found
+since section 46. Every previous negative result (privilege flags, section 51;
+device/UCB characteristics, section 52; the kernel-driver architecture, also
+section 52) was ruled out precisely because they're all about the *terminal* or
+the *process's privilege/identity* - and this finding shows the hang isn't there
+at all. It's in `LOGINOUT.EXE`'s own internal logic between "print welcome
+banner" and "activate the CLI image" - something specific to that step, for a
+`PRC$M_INTER`-spawned, real-credentialed process attached to a `PTD$` pty.
+Candidates not yet tested: whatever `LOGINOUT` does to query/set up the terminal
+before CLI invocation (it has already read banner text and written output
+successfully, so basic I/O works - this would have to be something more specific,
+e.g. a secondary characteristics negotiation, a broadcast-trapping setup call, or
+an accounting/quota finalization step that itself issues a `$QIO` the `PTD$`
+device answers differently than a real line would); next step is identifying
+exactly which system service `LOGINOUT` calls at that point (OpenVMS internals
+literature, or - more directly testable from here - watching the IRP queue on
+the *child's* own channels via SDA for anything new that appears specifically
+during this narrow window, rather than just the device's static UCB fields
+already checked and ruled out in section 52).
+
+**Correction, same session, before acting on it further:** this is a false lead.
+Checked the exact same `JPI$_IMAGECOUNT`/`JPI$_IMAGNAME` items, via DCL's
+`F$GETJPI` lexical, against two independent references: (1) a fresh, genuinely
+healthy telnet login held open at a real live `$` prompt - also reads
+`IMAGECOUNT=1`, `IMAGNAME=""`; (2) the long-running interactive `SYSTEM` console
+session this whole project is driven through (thousands of real commands, `CC`,
+`LINK`, `RUN` invocations over many hours) - `IMAGECOUNT=19853` (confirming the
+item does track real history) but `IMAGNAME=""` **still empty**, because it's
+currently idling at its own `$` prompt between images, exactly like the other
+two. **`IMAGECOUNT` stuck at 1 and `IMAGNAME` empty is indistinguishable between
+a healthy, working session and the stalled one** - this was never a real signal,
+and the "LOGINOUT never hands off to DCL" conclusion above does not hold. Also
+undermined independently by the stalled child's own channel list (checked via
+SDA in the same investigation): channels for `DCL.EXE;1` and `DCLTABLES.EXE;20`
+(section files) are already mapped, identical to the known-working `PRC$M_DETACH`-
+only session's channel list from section 52 - consistent with DCL already being
+the active CLI context, not LOGINOUT. Caught and corrected before spending
+further effort on this specific theory, per this project's standing practice
+(sections 39/48) of recording false leads openly rather than quietly dropping
+them.
+
+Net effect: section 53's specific test is closed as inconclusive-refuted, but the
+underlying question it was aimed at - what is this process actually doing/waiting
+on, moment to moment, during the stall - is still open and still the right
+question. `JPI$_IMAGECOUNT`/`IMAGNAME` just aren't the right instrument for it;
+something closer to the IRP/channel/lock level (already partially explored in
+sections 39/48/52, all on the *terminal* channel specifically) is more likely to
+show something real. Not yet tried: checking the child's *other* resource waits
+directly - `SHOW PROCESS/LOCKS`, pending timers (`SHOW PROCESS/ALL`'s own timer
+queue entry, if any), or AST queue state - rather than assuming the terminal
+channel is the only thing worth inspecting.
+
+## 54. A genuinely new, positive signal: DCL is alive and reacts to real input
+after the stall - it just never gets any output back out (2026-12-11)
+
+Tried the cheapest possible next test instead of more SDA archaeology: since the
+stalled child's one pending I/O (section 39/48/52's `IO$_NOP`/event-flag-29 read)
+looks structurally identical to a healthy DCL prompt waiting for a command line,
+what happens if it's actually *given* one? Extended `pty_probe13.c` to send a
+single blind `\r` keystroke 10 seconds into the hold window (via the existing
+`padded_write()` helper - same write path already proven reliable for banner
+text), then kept watching.
+
+**Result: real, measurable activity, for the first time in this whole
+investigation, after the credential dialog completes.**
+```
+[t+25s] sending a blind \r keystroke
+[t+25s] read_ast: iosb.status=%X0001 count=2 data=[\r\n]      <- echo of our keystroke
+[t+25s] read_ast: iosb.status=%X0001 count=8 data=[]          <- a SECOND completion, empty-looking payload
+[t+35s poll] state=%X00000005   (was %X0000000C at t+15s, through t+15s/35s/55s in the
+                                  earlier, no-keystroke run - this is the first state
+                                  change ever observed in this investigation)
+```
+Checked via SDA immediately after: the pty's operation count had incremented
+(new I/O genuinely happened), and the device is back to exactly one pending
+`FUNC=C000`/event-flag-29 read - the same shape as before, just a new instance of
+it. `F$GETJPI(...,"STATE")` on this child, both before and after, decodes to the
+same coarse `SHOW SYSTEM` category (`LEF`) either way - the numeric change is a
+different specific wait, not a jump to a different scheduling class, so not as
+dramatic as it first looked, but still a real, reproducible transition that
+simply never happens if the child is left alone.
+
+**What this means:** DCL (or whatever is now running after LOGINOUT's handoff -
+still not independently confirmed, see section 53's correction) is not frozen or
+deadlocked. It received the keystroke, processed it as a real line of input
+(the echo arrived, a second completion followed), and went back to waiting for
+the *next* line - the normal shape of a CLI's read-eval loop. **What never
+happens, before or after the keystroke, is any readable text coming back out**
+- no echoed `$`, no error message, nothing. The stall is not "the process is
+stuck and can't run," it's "the process is running its normal loop, but
+whatever it tries to *write* back to this pty never reaches this probe's
+reader."
+
+### Where this leaves the project
+
+This is the narrowest, most actionable framing found so far, and the first
+positive sign since section 46: the bug looks like a **lost-write problem
+specific to output generated after the `LOGINOUT`-to-CLI handoff**, not a
+device, privilege, or kernel-architecture problem. It's reminiscent of section
+37's already-fixed bug (`PTD$WRITE` silently dropping the first ~4 bytes of
+probe-originated writes) but on the *other* side: this time it would be the
+child process's own writes (DCL's prompt, or whatever runs after `LOGINOUT`)
+that never arrive, and unlike section 37's bug, `LOGINOUT`'s own banner/welcome
+writes earlier in the exact same session demonstrably DID work. So whatever
+breaks, breaks specifically between "writes issued by `LOGINOUT.EXE` itself"
+and "writes issued by whatever runs after it," on the identical channel.
+
+Not yet tried: checking if the SAME blind-keystroke trick, repeated several
+times (not just once), ever eventually produces visible output - and checking
+whether the "child's own write never arrives" theory can be confirmed more
+directly, e.g. by looking for a pending or recently-completed *write* IRP
+(rather than the read side already checked) on the channel at the moment right
+after a keystroke is sent, which hasn't been inspected yet.
+
+**Follow-up, same session:** extended `pty_probe13.c` to send up to six repeated
+blind `\r` keystrokes (15s apart) instead of just one, and polled `SHOW DEVICE`
+via SDA repeatedly across that window trying to catch a write IRP in flight.
+Confirmed real, repeated I/O activity each time (the device's operation count
+climbed steadily, 13 -> 25 across the run) - consistent with section 54's
+finding, not a new result - but never caught a write-function IRP mid-flight;
+every manual SDA snapshot landed back on the same single pending `FUNC=C000`
+read. **This specific technique (manual console-driven SDA polling) is too
+slow relative to real I/O completion time to catch a write IRP this way** -
+not a negative result about the write itself, just a dead end for *this*
+observation method. Confirming or refuting "the child's own writes are lost"
+needs a different technique - e.g. instrumenting the read side to report byte-
+for-byte whether a "$" or any text ever arrives after many keystrokes over a
+much longer hold, or finding a way to log write-completion status from inside
+the child's own context (not available without modifying `LOGINOUT`/`DCL`,
+which is DEC-supplied, closed-source).
+
+## 55. THE ROOT CAUSE, FOUND: the "$" prompt was arriving all along - every
+detector in this project's history (never dropbear's own production code) was
+blind to it because of an embedded NUL byte (2026-12-11)
+
+Built `pty_probe14.c` (`pty_probe13.c` with a hex dump added to `read_ast()`,
+logging every byte of every read completion in hex, not just via `%s`) purely
+to see what the mysterious "empty" 8-byte completion from section 54's
+keystroke test actually contained. The very first read completion after the
+login banners - the SAME one every previous probe in this project (sections
+27-54) has looked at and seen "nothing" - decodes as:
+
+```
+HEX (5 of 5 bytes): 0A 0D 00 24 20
+                     \n \r \0  $  ' '
+```
+
+**The real `"$ "` prompt was there the entire time**, immediately after a
+single stray NUL byte (almost certainly a VMS terminal-driver CR-fill
+character - a real, documented legacy feature for pacing slow physical
+terminals after a carriage return; `$TTYUCBDEF`'s `UCB$B_TT_CRFILL` field,
+extracted in section 52, is exactly this mechanism). Every single "$" or
+prompt detector this project has ever written - `stristr()`, printf's `%s`,
+`ends_with_dollar_prompt()` - is a NUL-terminated string operation, and every
+one of them silently stops at that leading NUL, seeing an "empty" line and
+concluding the prompt never arrived. **Sections 27 through 54 were all
+chasing a bug in this project's own diagnostic tooling, not in VMS, the pty
+device, or `LOGINOUT.EXE`.**
+
+Checked immediately whether dropbear's actual production code
+(`vms_pty.c`'s `vms_pty_read_ast()`) shares this blind spot: it does not - it
+copies bytes into its ring buffer in a plain byte-count loop
+(`for (i = 0; i < datalen && ...)`, line 359), never via a NUL-terminated
+string function. **This blind spot has only ever existed in this project's
+own test probes, never in the server code itself.**
+
+### The decisive confirmation
+
+Built `pty_probe15.c`: same `LOGINOUT.EXE`+`PRC$M_INTER` dialog as every probe
+since section 46, but with a new `byte_contains()` detector that scans the
+real byte range directly (never stops at an embedded NUL), used to find the
+real `"$ "` prompt and then drive a real end-to-end test: send `SHOW TIME`,
+confirm genuine DCL output comes back, confirm the UIC is still correct.
+
+**Result, on the real VAX:**
+```
+*** REAL "$ " PROMPT FOUND (byte-scan, ignoring any embedded NUL) ***
+*** IDENTITY CHECK: ... uic=%X00C00001 username=[TESTSSH     ] ***
+read_ast: count=11 data=[SHOW TIME\r\n]           <- our command, echoed correctly
+*** SHOW TIME command echoed back - DCL is genuinely processing real commands ***
+read_ast: count=24 data=[  11-DEC-2026 04:15:58]  <- REAL, correct VAX date/time
+*** REAL DCL OUTPUT RECEIVED in response to SHOW TIME - this is a genuinely
+    working, fully interactive LOGINOUT.EXE+PRC$M_INTER session with the
+    CORRECT real UIC ***
+```
+
+This is unambiguous: a `SYS$CREPRC(LOGINOUT.EXE, PRC$M_DETACH|PRC$M_INTER,
+uic=0)` session, authenticated with real credentials over this port's
+existing `PTD$`-based pty, is a **fully working, correctly-UIC'd, genuinely
+interactive VMS session** - real commands in, real correct output out. (A
+follow-up `LOGOUT` sent immediately after got garbled in the probe's own
+write timing - a minor, separate loose end in this one-shot test script, not
+a reason to doubt the `SHOW TIME` result above, which is unambiguous and
+already closes the question this section set out to answer.)
+
+### What this means for the project
+
+**The user's hard requirement - find a real path to a working session in the
+authenticated user's own real identity, or abandon the port - is met.** The
+mechanism sections 41-46 already proved gives the correct UIC
+(`LOGINOUT.EXE`+`PRC$M_INTER`+real pre-staged credentials) was never actually
+broken for interactive use. Every reason this project had for not integrating
+it into `vms_pty.c` (sections 48, 51-54's entire "$ stall" investigation) was
+built on a false premise, now corrected.
+
+**Integration path, not yet done:** `vms_pty.c`'s current production spawn
+(`vms_pty_spawn_dcl()`, sections 41-44) deliberately avoids `LOGINOUT.EXE` and
+`PRC$M_INTER` specifically to dodge the (illusory) stall, at the cost of
+running every session under the listener's own UIC (`SYSTEM`) - the original
+security bug this whole investigation was chasing. The fix is to swap that
+call site to `SYS$CREPRC(LOGINOUT.EXE, PRC$M_DETACH|PRC$M_INTER, uic=0)` with
+real pre-staged credentials (exactly section 46/this section's probes), since
+dropbear's own read path (`vms_pty_read_ast()`) already handles the resulting
+byte stream correctly (byte-count based, not string based) and needs no
+change at all for this. What does need attention: dropbear's higher-level
+code that decides a shell session is "ready" (if any such check exists above
+`vms_pty.c` itself) must not do its own NUL-terminated string matching on the
+pty output, or it would inherit this project's own now-diagnosed blind spot -
+worth a specific, targeted check before wiring this in for real, but not
+expected to be a problem since the actual channel-relay path (`common-channel.c`)
+was already confirmed byte-count based back in section 17/34's integration
+work.
+
+## 56. Integrated section 55's fix into `vms_pty.c` for real; first attempt hit a
+new, different bug (a double banner), diagnosed and left open going into the
+next session.
+
+Replaced `vms_pty_start()`'s production spawn with a minimal prelogin design:
+a small line-collection dialog local to `vms_pty.c` (no authentication logic
+of its own - `LOGINOUT.EXE` remains sole authority on whether credentials are
+valid) synthesizes its own `Username:`/`Password:` prompts, collects the two
+lines the remote SSH client types, then calls `SYS$CREPRC(LOGINOUT.EXE,
+PRC$M_DETACH|PRC$M_INTER, uic=0)` and pre-stages both lines as one bundled
+`"username\rpassword\r"` write into the newly-spawned process's pty - the
+only mechanism section 55 (via `pty_probe15.c`) ever proved works around Bug
+A (section 37: `LOGINOUT`'s password-field read doesn't wait for
+asynchronously-arriving input, so the line must already be sitting in the
+type-ahead buffer before the read is issued).
+
+First end-to-end test over real SSH showed a broken login: the banner and
+`Username:` prompt arrived twice before anything else happened. Added
+temporary debug logging (to the spawn function and the line-collector) and
+confirmed, from the server's own log, that the spawn function fired exactly
+once, with fully correct, uncorrupted credentials (`user=[TESTSSH]
+pwlen=10`) - ruling out a double-spawn bug in this port's own line-collection
+logic. The real cause, found by re-reading `pty_probe15.c`'s actual source
+side by side with the new code: this implementation wrote the pre-staged
+credential line **synchronously, immediately after `SYS$CREPRC` returned
+success** - an assumption that was never actually tested. `pty_probe15.c`
+instead waits for the freshly-spawned `LOGINOUT`'s own first output chunk to
+contain `"Username:"` before writing anything. Writing too early races
+`LOGINOUT`'s own startup and type-ahead buffer setup, producing the double
+banner. Left open at the end of this session, to be fixed by deferring the
+write to match `pty_probe15.c` exactly.
+
+## 57. Section 56's deferred-write fix implemented and fully verified
+end-to-end on the real VAX; a second, independent real bug found and fixed
+along the way.
+
+Reworked the spawn path so it no longer writes immediately: `pty->spawning`
+is set true right after a successful `SYS$CREPRC`, with the pre-staged
+credential line held in a new struct field (`pty->spawn_credline`) instead of
+being sent. `vms_pty_read_ast()` gained a check, active only while
+`spawning`, that scans each incoming chunk for a case-insensitive
+`"Username:"` using a new helper, `bytes_contain_ci()` - explicitly a
+byte-range scan, not a NUL-terminated string function, per section 55's own
+diagnosed blind spot. Only once that scan matches does the AST itself fire
+the deferred write and flip `logged_in`, exactly mirroring
+`pty_probe15.c`'s proven sequence. Output chunks seen while `spawning` is
+true are scanned but not echoed to the remote client, since the client
+already answered this port's own synthetic `Username:`/`Password:` prompts
+and would otherwise see `LOGINOUT`'s internal prompt dialog a second time.
+
+Verified on the real VAX: a real SSH login against the disposable `TESTSSH`
+account reached a genuine `$` prompt, with the clean banner this time (no
+double prompt). `SHOW PROCESS` confirmed the actual, sought-after fix:
+
+```
+User Identifier:    [TESTSSH]
+Process name: "TESTSSH"
+Default file spec:  DUA1:[TESTSSH]
+```
+
+The session's real UIC is the authenticated account's own - not `SYSTEM`,
+the listener's identity, which is the exact security bug this whole
+multi-session investigation (sections 41-57) was chasing. This closes it.
+
+A second, independent bug turned up during rigorous post-fix verification
+(not something that was being looked for): running `SHOW PROCESS` followed
+by `LOGOUT` showed `LOGOUT` arrive garbled as `132BLOGOUT`
+(`%DCL-W-IVVERB`). Ruled out test-harness pacing first, by writing a more
+carefully-paced test script that waits for each command's own echo before
+sending the next and reproducing the identical garbling - confirming a real
+server-side bug, not a timing artifact. Root cause: `vms_pty_write_running()`
+reuses a single staging buffer (`pty->write_stage`) across every write, and
+only cleared the portion about to be reused (the leading `WRITE_PAD_LEN`
+pad bytes plus the new write's own length). Stale bytes from a longer
+*previous* write (the 19-byte pre-staged credential line) remained in the
+buffer past a later, shorter write's length (the 7-byte `"LOGOUT\r"`), and
+the undocumented `PTD$WRITE` driver behaviour already known to not strictly
+respect the requested length (`WRITE_PAD_LEN` itself, section 37) apparently
+picked up that stale tail too. Fixed by zeroing the *entire* staging buffer
+before every write, not just the part about to be overwritten. Re-verified
+with the paced test script: completely clean output, `LOGOUT` succeeded
+normally (`"TESTSSH logged out at ..."`).
+
+**Known, accepted, not-yet-addressed limitation:** if a real user mistypes
+their password on this one-shot pre-staged attempt, `LOGINOUT`'s own retry
+dialog becomes live and transparent over the relay (this port's synthetic
+prelogin dialog only runs once, before the spawn). A normal, manually-typed
+retry at that point would hit Bug A again, since it arrives as ordinary
+trickled keystrokes rather than one pre-staged write. Not addressed in this
+session; worth documenting honestly rather than silently glossing over, and
+revisiting before calling the login path production-ready.
+
+`TESTSSH` was disabled again (`/FLAGS=DISUSER`) at the end of this session,
+per this project's standing convention.
+
+## 58. Reverse-engineering phase 1: found a real, working VAX disassembler
+(VSI's own `dism32` freeware), used it on DEC's real `TCPIP$TELNET`,
+`TCPIP$FTP_SERVER`/`TCPIP$FTP_CHILD`, and `LOGINOUT.EXE`, and found that
+neither of DEC's own TCP/IP services actually does what this port does -
+each solves the "run as the authenticated user" problem completely
+differently, and neither needed a PTY probe mechanism at all.
+
+### Tooling found
+
+No modern tool (Ghidra, Capstone, radare2) understands the undocumented
+OpenVMS VAX executable image container format - only raw VAX instruction
+decoding, if that. VSI (today's OpenVMS vendor) hosts the actual answer on
+their own freeware page: **`dism32`** - "OpenVMS VAX Disassembler:
+translates an executable, shareable, or system image into Macro-32
+sources," public domain, direct download, no registration
+(`vmssoftware.com/software/freeware/DISM32.zip`). It shipped as a
+ready-to-run VAX image (no build needed) plus ~35 `.offset` files (per
+shareable-image symbol-resolution tables for the RTLs/`SECURESHR` etc.).
+Confirmed working directly against this VAX's own OpenVMS 7.3: produced a
+clean, complete 75,000-line MACRO-32 disassembly of `LOGINOUT.EXE`, a
+47,000-line one of `TCPIP$FTP_CHILD.EXE`, and a 94,000-line one of
+`TCPIP$TELNET.EXE` (6114 resolved symbols on that last one). `ANALYZE/IMAGE`
+(already built into VMS, no download) complements it well for section
+layout and shareable-image dependency lists without needing to read a full
+disassembly. Same freeware page also has `OBJECT`/`STB` (.OBJ/.STB dumpers),
+`UNMACRO` (another disassembler, full C source included), `GLOB`, and
+`DST-SCANNER` - not needed this session, kept for later.
+
+### What `LOGINOUT.EXE`'s own disassembly confirms
+
+Heavy, repeated use of `SYS$CMKRNL` (Change Mode to Kernel) throughout
+`LOGINOUT.EXE`, plus `SYS$SETPRV` and direct reads of `CTL$GL_UAF_FLAGS`.
+This is exactly what this project's own design already assumed: the actual
+process-identity switch is privileged, kernel-mode work, done by code that
+has (and uses) `CMKRNL`, not something achievable from ordinary user-mode
+code. It's independent confirmation that delegating to a real
+`SYS$CREPRC(LOGINOUT.EXE, ...)` (sections 46/55-57) was the only sound
+approach available to this port - there's no documented, unprivileged
+system service this port could have called directly instead.
+
+### What DEC's own TCP/IP services do instead - and why neither is a model
+to copy
+
+**FTP doesn't switch the process UIC at all.** `TCPIP$FTP_SERVER.EXE` calls
+only `SYS$GETUAI` (read-only - checks the password/account against
+`SYSUAF`); neither it nor `TCPIP$FTP_CHILD.EXE` calls `SYS$CREPRC`,
+`LOGINOUT`, `SYS$SETUAI`, or `SYS$CMKRNL` anywhere. Confirmed via
+`TCPIP SHOW SERVICE FTP/FULL`: the service runs permanently under a fixed
+service account, `TCPIP$FTP`, dispatched to `TCPIP$FTP_RUN.COM`. So FTP's
+"security" is RMS/ACL-style access checking performed *as* the service
+account, using the authenticated user's UIC as a parameter, never a real
+process-identity switch. That's a materially weaker model than what this
+port does for SSH (sections 46/55-57's real `LOGINOUT`-based UIC switch) -
+not something to imitate.
+
+**Telnet doesn't spawn a per-connection server image at all.**
+`TCPIP$TELNET.EXE` (605 blocks, the file actually present in
+`SYS$SYSTEM:`) turned out, on disassembly, to be the **outbound telnet
+client command** (`LIB$SPAWN`/"Spawn" sub-command strings, no
+listen/accept-side code, no `PTD$`/pty calls at all) - not the inbound
+daemon this project assumed it was going in. `TCPIP SHOW SERVICE
+TELNET/FULL` shows why there's no separate inbound server image to find:
+`File: not defined`, `Flags: Listen Rtty IPv6`. The `Rtty` flag means
+inbound Telnet is handled inside UCX/TCPIP's own kernel-resident code,
+which creates a real, kernel-integrated pseudo-terminal device (visible to
+the rest of VMS as an ordinary terminal line) and lets VMS's completely
+standard terminal-login path (the same one physical terminal lines and LAT
+use) spawn `LOGINOUT` on it - no user-mode auxiliary-server image, no
+`SYS$CREPRC` call in any disassemblable `.EXE`, ever. This is a genuinely
+different, more deeply OS-integrated architecture than either FTP's or this
+port's own `PTD$`-based approach, and it explains why no amount of
+disassembling user-mode TCPIP images turned up the mechanism - it lives in
+driver-level code, not examined this session.
+
+### Where this leaves the project
+
+Neither DEC service is a template this port should (or safely could) copy:
+FTP's model is weaker than what sections 46/55-57 already built for SSH;
+Telnet's model requires kernel-resident driver work entirely outside this
+port's scope (writing or hooking a terminal-class driver, not something
+`SYS$CREPRC`-based code can do). The `LOGINOUT`+`SYS$CREPRC` design this
+port already settled on remains the right choice - this phase's value was
+confirming that externally, not finding a shortcut to replace it.
+
+**Still open, not investigated this session:** the two unresolved
+`SECURESHR`/`SECURESHRP` fixups in `TCPIP$FTP_CHILD.EXE` (only 2 call
+sites, names not resolved by `dism32`'s offset tables) - plausibly an
+access-check routine, not followed up; and the Telnet `Rtty` pseudo-terminal
+driver mechanism itself, which would need VMS crash-dump/SDA-level
+analysis of TCPIP's kernel code, a substantially bigger undertaking than
+anything tried this session, and not something to start without a
+deliberate decision to scope it.
+
+## 59. Reverse-engineering phase 2: WASD's real source (a genuine
+`$PERSONA_ASSUME`-based alternative, used for a different trust model than
+ours), a dead end chasing a commercial SSH eval kit, and two more DEC
+services confirming phase 1's pattern.
+
+### WASD web server - real GPL source, not a disassembly this time
+
+Found and downloaded WASD (Mark Daniel's GPL web server for OpenVMS) v8.5
+(2004), the last version with a VAX kit, from an archived mirror
+(`digiater.nl` - current `wasd.vsm.com.au` dropped VAX support entirely,
+"VAX is no more"). Full C source, not binary.
+
+**A genuinely different, real mechanism found: `src/httpd/persona.c`.**
+VMS 6.2+ has documented `SYS$PERSONA_CREATE`/`SYS$PERSONA_ASSUME`/
+`SYS$PERSONA_DELETE` system services that let a *privileged, already-running*
+process switch its own identity in place - no new process, no password
+re-entry, no pty tricks. WASD uses exactly this in `dcl.c` right before
+`sys$creprc()` when spawning a CGI script under a non-server account:
+`PersonaAssume(tkptr->CrePrcUserName)` switches the *server's own* identity
+first, so the subsequently-spawned script process inherits it directly.
+**This only works because WASD has already authenticated the request some
+other way** (HTTP Basic/Digest auth checked against `SYSUAF` in
+`authvms.c`, or a site-configured default scripting account) - `$PERSONA_ASSUME`
+itself doesn't check a password; it's available to a sufficiently privileged
+caller (needs `IMPERSONATE` or similar) purely as an identity switch.
+WASD's own doc comments are explicit that this is dangerous if misused,
+hence the `/PERSONA=ident-name|RELAXED|AUTHORIZED` restrictions.
+
+**Not a replacement for sections 46/55-57's design, but worth remembering
+for later:** our dropbear port already authenticates (via `LOGINOUT`'s own
+password check, or - for pubkey auth - via SSH's own cryptographic
+verification before `LOGINOUT` is ever involved) before any identity switch
+happens, so the "is this safe" question WASD's design worries about is
+already answered the same way. The interesting idea `persona.c` raises for
+a *future* phase: for an SSH session authenticated by **public key** (not
+password), there is no VMS password to re-enter at all - `$PERSONA_ASSUME`
++ `SYS$CREPRC` of `DCL.EXE` directly (instead of `LOGINOUT.EXE` with a
+pre-staged password line) could sidestep the entire Bug A saga for that case
+specifically. The real cost: dropbear would have to do its own equivalent
+of `LOGINOUT`'s other work (job quota setup, `SYLOGIN.COM`/`LOGIN.COM`,
+intrusion/break-in evasion accounting) by hand, or accept a session missing
+some of that ceremony. Not pursued this session - the current design already
+works end to end (sections 46/55-57) and this would be a substantial,
+separate redesign, not a drop-in fix.
+
+Also confirmed in `dcl.c`: WASD's own "network mode" scripting (DECnet-style
+proxy login) uses `sys$creprc()` with `&LoginOutDsc` (i.e. it also spawns
+real `LOGINOUT.EXE`, same as our port) but with `LGI$M_NET_PROXY` and
+`PRC$M_NOPASSWORD` flags - a VMS-documented "trusted proxy login" path that
+skips the password prompt entirely. This needs a SYSUAF proxy-login
+database entry (`NETPROXY.DAT`-style) per account, so it's not a general
+answer for arbitrary SSH users either, but it's a second concrete example of
+VMS's own supported ways to avoid re-entering a password after identity is
+already established some other way.
+
+**Attempting an actual build hit a dead end worth documenting plainly, not
+chasing further:** the VAX object kit (`HTROOT853-VAX.ZIP`) round-tripped
+byte-identical through upload/download but still failed `LINK` with
+`%LINK-W-ILLRECTYP` on every module - a real VMS object-file record-framing
+problem baked into this 20-year-old mirrored zip, not a transfer bug (verified
+with `cmp` after a full round-trip). Falling back to a full source compile
+(`@BUILD_HTTPD COMPILE`) ran into the same class of packaging defect in at
+least one source file (`GRAPH.C`): raw VMS variable-length-record framing
+bytes leaked directly into the "text" file content, which sent DEC C (or the
+build script echoing it) into a long garbled loop, recovered cleanly with
+`vaxctl interrupt`. Other source files (`dcl.c`, `persona.c`, the ones that
+actually mattered) read perfectly cleanly - only some files in this specific
+mirror are affected. Not worth more effort to repair a 20-year-old archive;
+the source-reading goal was already met without a working build.
+
+### Process Software's commercial SSH for OpenVMS - blocked, not pursued
+
+Confirmed it exists and explicitly supports VAX (down to V5.5-2, still in a
+July 2025 admin guide) - a real production SSH2/FIPS-140-2 server for this
+exact platform. But there is no anonymous download or demo kit: the vendor's
+"free trial" is a sales-contact form only ("an account representative will
+contact you"). Getting a copy would mean giving a third-party vendor's sales
+team contact details and entering an evaluation relationship - decided this
+isn't something to do on Charles's behalf without him choosing to; skipped
+per his explicit answer. If he requests a kit himself later, it's disassemblable
+the same way as section 58's DEC images.
+
+### Two more DEC TCPIP services disassembled - same pattern as section 58, now 4-for-4
+
+- **`TCPIP$RLOGIN.EXE`**: turned out to be the *client* command too (no
+  `CREPRC`/`LOGINOUT`/`CMKRNL`/`PTD$` calls at all) - same pattern as
+  `TCPIP$TELNET.EXE` in section 58. `TCPIP SHOW SERVICE` confirms this
+  install has no RLOGIN service configured at all (only FTP and TELNET are
+  enabled), consistent with inbound rlogin, like telnet, riding the same
+  kernel-resident `Rtty` terminal mechanism rather than a separate
+  disassemblable daemon image.
+- **`TCPIP$POP_SERVER.EXE`**: same pattern as `TCPIP$FTP_SERVER.EXE`
+  (section 58) - calls only `SYS$GETUAI` (read-only account/password check)
+  and `SYS$SETPRV`; never `SYS$SETUAI`, `SYS$CMKRNL`, or `SYS$CREPRC`. Mailbox
+  access is served under the service's own trusted identity after
+  authenticating the caller, not via a real per-connection UIC switch.
+
+**Updated overall picture:** every DEC TCPIP service that serves a *resource*
+(FTP files, POP mail) authenticates then serves it under its own persistent
+service-account identity, never switching the OS process UIC. Only the
+*terminal/login*-class services (Telnet, and apparently RLOGIN) get a
+genuinely correct per-user UIC, and they get it for free from the kernel's
+own `Rtty` + standard terminal-login path, not from any mechanism visible in
+a disassemblable user-mode image. This still leaves `LOGINOUT.EXE` +
+`SYS$CREPRC` (sections 46/55-57) as the right (and only practical,
+non-kernel-level) way for a *user-mode* server like dropbear to get a real
+UIC switch for an interactive session - now checked against five real DEC/
+third-party data points (`LOGINOUT` itself, FTP, Telnet, RLOGIN, POP), not
+just one.
+
+## 60. Pubkey auth without a VMS password: found the real mechanism, verified
+end to end on the real VAX (2026-12-11)
+
+**The question:** once SSH public-key authentication succeeds (no VMS
+password involved at all - `svr-authpubkey.c`'s existing VMS-specific code,
+section 21, already handles the SSH-level check), can the resulting session
+still get a real `LOGINOUT.EXE` session - correct real UIC, `SYLOGIN.COM`
+run, genuine interactive DCL - without `LOGINOUT` prompting for a VMS
+`Username:`/`Password:` a second time? `ses.authstate.pubkey_options` is
+already set non-NULL after a successful pubkey auth (used today only for the
+`SSH_PUBKEYINFO` env var, `svr-chansession.c` ~line 1165) but nothing
+currently uses it to change how `vms_pty_start()` spawns the session.
+
+**First design, from WASD's source (section 59), turned out wrong in two
+ways.** WASD's `persona.c`/`dcl.c` use `SYS$PERSONA_CREATE`/`_ASSUME` to
+switch identity, then `SYS$CREPRC` with `PRC$M_NOPASSWORD` and an
+`LGI$M_NET_PROXY`-tagged login-data structure for its DECnet-proxy scripting
+path. Two problems found building real probes against this:
+
+- `LGI$M_NET_PROXY`'s actual bit value is **not obtainable on this VAX at
+  all**: WASD doesn't `#include <lgidef.h>` or define it locally (so it must
+  come from a newer VMS version's `<prcdef.h>`); this VAX's own
+  `SYS$STARLET_C.TLB(LGIDEF)` module turned out to be `LOGINOUT`'s *error
+  message* definitions, not a login-flags structure at all. Per this
+  project's standing rule, an undocumented/unverifiable flag value was not
+  guessed against the live listener.
+- `PRC$M_NOPASSWORD` was the wrong flag for this scenario anyway (see below).
+
+**Built two standalone probes** (`probes_pty/pty_probe20.c`,
+`pty_probe21.c`) testing `SYS$PERSONA_CREATE("TESTSSH")` +
+`SYS$PERSONA_ASSUME` followed by `SYS$CREPRC` with
+`PRC$M_DETACH|PRC$M_INTER|PRC$M_NOPASSWORD|PRC$M_INHERIT_PERSONA` (against
+`LOGINOUT.EXE` and, as a fallback, spawning `DCL.EXE` directly) -
+`PRC$M_INHERIT_PERSONA 0x200000` ("process gets persona of caller") and
+`PRC$M_NOPASSWORD 0x2000` ("don't prompt for username and password") both
+came from this VAX's own real `SYS$STARLET_C.TLB(PRCDEF)`, extracted this
+session, not guessed. `SYS$PERSONA_CREATE`/`_ASSUME` both succeeded (this
+session's `SYSTEM`-equivalent process has `IMPERSONATE` enabled, not just
+authorized - the privilege risk flagged in section 59 didn't materialize).
+But **`SYS$CREPRC` itself rejected the flag combination outright with
+`SS$_IVSTSFLG`** ("invalid status flag") in both probes.
+
+**Found the real documented combination** via VSI's own OpenVMS Programming
+Concepts Manual, section 33.5.6 "Using CREPRC on Behalf of a User"
+(`digiater.nl` mirror) - its worked example is this exact scenario (a server
+authenticates a user some other way, then wants a real `LOGINOUT` session
+under that identity with no further password prompt). Its `$CREPRC` call
+uses `STSFLG = PRC$M_NOUAF + PRC$M_INHERIT_PERSONA`, **not**
+`PRC$M_NOPASSWORD` - manual's own words: "The PRC$M_NOUAF flag prevents
+LOGINOUT from modifying process quotas, while the PRC$M_INHERIT_PERSONA
+prevents LOGINOUT from modifying the process persona, allowing use of the
+persona... of the parent process... The main purpose of LOGINOUT in this
+case becomes setting up the DCL environment." Matches this VAX's own
+`PRCDEF.H` comment for `PRC$M_NOUAF`: "BYPASS LOGIN VERIFICATION FOR
+DETACHED PROC."
+
+**Still rejected with `SS$_IVSTSFLG` three more times** (`pty_probe22.c`:
+`DETACH|INTER|NOUAF|INHERIT_PERSONA`; `pty_probe23.c`: the manual's literal
+`NOUAF|INHERIT_PERSONA` alone, no `DETACH`/`INTER`) - isolating that
+**`PRC$M_INHERIT_PERSONA` itself is the bit this VMS 7.3 kernel's `$CREPRC`
+doesn't accept**, even though it's defined in this VAX's own extracted
+header. VSI's manual example was presumably written against a later VMS
+version where this flag is actually implemented.
+
+**The real, working mechanism** (`pty_probe24.c`, `pty_probe26.c`):
+`PRC$M_INHERIT_PERSONA` isn't needed at all. `SYS$PERSONA_ASSUME` already
+switches *this* process's own identity before the `$CREPRC` call, so the
+spawned process inherits that (now-correct) identity automatically - no
+special flag required for that part. `PRC$M_NOUAF` alone is what suppresses
+`LOGINOUT`'s own `Username:`/`Password:` dialog:
+
+- `pty_probe24.c`: `SYS$CREPRC(LOGINOUT.EXE, PRC$M_NOUAF)` (a plain
+  subprocess, no `DETACH`/`INTER`) - accepted, no password prompt, straight
+  to a real `$` prompt. `LIB$GETJPI` confirmed the child's UIC was
+  `%X00C00001` (TESTSSH's real UIC) with username `TESTSSH` - not
+  `%X00010004` (SYSTEM's). `SHOW TIME` and `LOGOUT` both worked, with real
+  DCL output and full accounting on logout.
+- `pty_probe25.c`: adding `PRC$M_INTER` back (`DETACH|INTER|NOUAF`) brought
+  the full `Username:` dialog straight back, with `NOUAF` and the assumed
+  persona making no difference - **`PRC$M_INTER` is specifically the flag
+  that forces `LOGINOUT`'s interactive login dialog**, independent of
+  `NOUAF`/persona.
+- `pty_probe26.c`: `DETACH|NOUAF` (no `INTER`) - the combination dropbear
+  actually needs (a **detached**, independently-surviving process, which a
+  plain subprocess is not) - worked exactly like `pty_probe24.c`: no
+  password prompt, confirmed correct UIC (`%X00C00001`/`TESTSSH`), and this
+  time as a genuinely detached process. The real `SYLOGIN.COM` ran (`$ SET
+  NOON`, `$ VERIFY = F$VERIFY(F$TRNLNM("SYLOGIN_VERIFY"))` both arrived as
+  real echoed output), reaching a real `$` prompt. (The probe's own
+  follow-up `SHOW TIME` script mistimed against `SYLOGIN.COM`'s own output
+  and timed out waiting for an echo that had already gone by - a probe-script
+  artifact, not a finding about the mechanism: the mechanism itself is
+  fully confirmed by the UIC check, the absence of any password prompt, and
+  `SYLOGIN.COM` genuinely running.)
+
+**Conclusion: `SYS$PERSONA_CREATE`/`SYS$PERSONA_ASSUME("<ssh user>")`
+followed by `SYS$CREPRC(LOGINOUT.EXE, PRC$M_DETACH|PRC$M_NOUAF)` - no
+`PRC$M_INTER`, no `PRC$M_INHERIT_PERSONA`, no `PRC$M_NOPASSWORD` - is the
+real, verified mechanism** for giving a pubkey-authenticated SSH session a
+correct-UIC, full-`SYLOGIN.COM`-ceremony `LOGINOUT` session with no second,
+redundant VMS password prompt. This is a different `$CREPRC` flag
+combination from the project's existing, already-working
+password-based design (sections 46/55-57's `PRC$M_DETACH|PRC$M_INTER`,
+*no* `NOUAF`, real `Username:`/`Password:` dialog) - the two paths would
+coexist in `vms_pty_start()`, selected by whether
+`ses.authstate.pubkey_options` is set, not replace one another.
+
+**Still open, not yet tested:** whether dropping `PRC$M_INTER` changes
+anything else `LOGINOUT`/DCL depends on beyond suppressing the login dialog
+(terminal/line-editing mode behavior, process-termination semantics, job
+accounting class) - everything observed so far (real `SYLOGIN.COM`, real DCL
+prompt, real `SHOW TIME`/`LOGOUT` in the earlier subprocess test) looked
+normal, but a full interactive session hasn't yet been driven to completion
+without `PRC$M_INTER` the way `pty_probe15.c` did with it. Also open: wiring
+this into `vms_pty.c`/`svr-chansession.c` for real (reading
+`ses.authstate.pubkey_options`, calling `$PERSONA_CREATE`/`_ASSUME` with the
+authenticated username, branching the `$CREPRC` flags) - not started, this
+section is probe-verified research only, per this project's standing
+probe-before-integrating rule.
+
+## 61. Section 60 wired in for real; found a genuine architectural blocker
+testing against the real listener, not fixed yet (2026-12-11)
+
+**What changed.** `ses.authstate.pubkey_options` turned out to be unusable
+as the "was this pubkey auth" signal on this port: `vms/localoptions.h` sets
+`DROPBEAR_SVR_PUBKEY_OPTIONS 0`, so `checkpubkey_line()`'s whole
+`*ret_options = ...` assignment is compiled out (`#if
+DROPBEAR_SVR_PUBKEY_OPTIONS_BUILT`) - it stays `NULL` on every successful
+pubkey login here, not just ones with no `authorized_keys` options string.
+Added a dedicated `#ifdef __VMS` field instead,
+`ses.authstate.vms_auth_via_pubkey` (`src/auth.h`), reset at the top of
+every `recv_msg_userauth_request()` call (`src/svr-auth.c`) and set only by
+`svr_auth_pubkey()`'s real full-success branch (`src/svr-authpubkey.c`,
+right before its `send_msg_userauth_success()`) - by the time `authdone`
+goes true and this function stops being called, whatever it last holds is
+the method that actually succeeded.
+
+Added `vms_pty_start_pubkey()` (`vms/vms_pty.c`/`.h`) implementing section
+60's verified mechanism: `SYS$PERSONA_CREATE`/`_ASSUME(username)` then
+`SYS$CREPRC(LOGINOUT.EXE, PRC$M_DETACH|PRC$M_NOUAF)`, reverting/deleting
+the persona right after - skips `vms_pty_start()`'s whole prelogin
+Username:/Password: line-collector entirely, going straight to "running"
+mode. `svr-chansession.c`'s `ptycommand()` branches on
+`ses.authstate.vms_auth_via_pubkey` to call this instead of the normal
+`vms_pty_start()`. Linux build rebuilt clean (`make dropbear`, no new
+warnings); full VAX server rebuild (45 modules, 0 failed) and link both
+clean.
+
+**Real end-to-end test, found a genuine blocker.** Generated a disposable
+RSA test keypair (this build only has `DROPBEAR_RSA` enabled, not
+`ED25519`), installed the public half as `TESTSSH`'s `authorized_keys`,
+started the listener by hand (the same `SPAWN/NOWAIT/.../PROCESS=
+"DROPBEAR_SSH"` pattern `DROPBEAR_STARTUP.COM` uses), and connected with a
+real `ssh -i <key> -tt` client through the NAT port-forward. **Pubkey
+authentication itself succeeded cleanly** (`Pubkey auth succeeded for
+'testssh'...` in the log, and the client's own `Authenticated ... using
+"publickey"`) - but the pty/session step failed:
+
+```
+vms_pty_spawn_loginout_pubkey: SYS$PERSONA_ASSUME failed, status=%X00002C22
+ptycommand: failed to start pty/LOGINOUT
+```
+
+`%X00002C22` decodes (`F$MESSAGE`) to `SS$_NOCHJIB`, "more than one process
+in job; JIB not changed." None of section 60's probes (20-26) ever hit
+this - they were all run directly via `RUN` from the top-level interactive
+job, a single-process job. The real dropbear listener is **not** that: per
+`DROPBEAR_STARTUP.COM`, it's started via DCL `SPAWN/NOWAIT`, which always
+creates a *subprocess* of the job that's running at the time (today, the
+interactive `SYSTEM` login `vaxctl start` performs) - so the listener's job
+has at least two processes (the original login + the spawned listener),
+and `SYS$PERSONA_ASSUME` correctly refuses to silently reassign a
+job-wide identity (the JIB) when more than one process shares it. This
+isn't specific to testing by hand either - `DROPBEAR_STARTUP.COM`'s real,
+automatic production path uses the exact same `SPAWN/NOWAIT`, so this
+would happen on a real boot too, not just this manual test.
+
+**Tried an alternative that avoids `$PERSONA_ASSUME` entirely, found it
+doesn't work either.** Built `probes_pty/pty_probe27.c`: look up the
+target username's real UIC directly via `SYS$GETUAI` (item code
+`UAI$_UIC` = 6, confirmed via this VAX's own `SYS$STARLET_C.TLB(UAIDEF)`,
+no `<iledef.h>`/`<uaidef.h>` module available so the item-list-3 struct is
+built by hand in this project's existing `getdvi_item` shape), then pass
+that UIC value directly as `SYS$CREPRC`'s own `uic` argument (no persona
+call at all) alongside `PRC$M_DETACH|PRC$M_NOUAF`. One real bug on the way
+(`SS$_BADPARAM` from a one-element, unterminated item list - the real
+item was filled in correctly before the overall call still failed, which
+is what pointed at a missing terminator entry rather than the item code
+itself being wrong). Fixed and retested: `SYS$CREPRC` succeeded, no
+password prompt, real `SYLOGIN.COM` ran - but `LIB$GETJPI` showed the
+child got **`SYSTEM`'s UIC** (`%X00010004`), not `TESTSSH`'s
+(`%X00C00001`), despite the real UIC being passed in. Conclusion:
+`PRC$M_NOUAF`'s "bypass login verification, use the caller's current
+persona" behavior genuinely depends on a persona actually having been
+assumed - passing a UIC value directly through `$CREPRC`'s own `uic`
+argument doesn't substitute for that; without `$PERSONA_ASSUME`, the
+child just inherits the creator's real, unmodified identity regardless of
+what UIC number was passed.
+
+**Where this leaves things:** the mechanism itself (section 60) is still
+correct and verified - the blocker is specifically that `$PERSONA_ASSUME`
+needs to run in a single-process job, and the listener's current startup
+method (`DROPBEAR_STARTUP.COM`'s `SPAWN/NOWAIT`) never gives it one. Fixing
+this for real means changing how the listener process itself gets created
+- most plausibly, spawning it as a genuinely detached process (its own job,
+via `SYS$CREPRC`/`PRC$M_DETACH` instead of DCL `SPAWN`) rather than a
+subprocess of whatever interactive session happens to be running at boot.
+That's a change to this port's listener-startup architecture, not just
+`vms_pty.c`'s internals - per this project's "large changes" ground rule,
+worth a deliberate decision before building it, not folded silently into
+this session's work. The password-based login path (sections 46/55-57) is
+completely unaffected by any of this - it never touches `$PERSONA_ASSUME`
+and keeps working exactly as before.
+
+## 62. Listener made genuinely detached; found and fixed a second real
+blocker; full pubkey-no-password login verified end to end (2026-12-11)
+
+**Fix 1: a genuinely detached listener.** New `vms/vms_detach_launch.c`
+(built via new `vms/build_detach_launch.com`) replaces
+`DROPBEAR_STARTUP.COM`'s DCL `SPAWN/NOWAIT` with
+`SYS$CREPRC(LOGINOUT.EXE, PRC$M_DETACH|PRC$M_NOUAF)` - the same mechanism
+section 60/61 already proved, applied to the *listener itself* this time,
+not a per-connection session. `SYS$INPUT` is given directly as
+`DROPBEAR_LISTEN_LOOP.COM`'s own file spec (no `@`) - the same "a batch
+job's SYS$INPUT is its own submitted command file" idiom VMS batch queues
+use, standing in for them since this system's queue manager is disabled
+(section 20). The listener is now a real detached process, its own job -
+confirmed via `SHOW PROCESS/ID=.../PRIVILEGE` (full privilege set,
+inherited correctly from the creating `SYSTEM` login) and by a direct
+functional test (`VMS_DETACH_LAUNCH` launching `probes_pty/pty_probe26.c`
+instead of the real listener loop, as a sanity check that *any* program
+launched this way can itself successfully `$PERSONA_ASSUME` - it could).
+`DROPBEAR_STARTUP.COM` now calls it via a plain foreign-command symbol
+(`VMS_DETACH_LAUNCH :== $...`), not `SPAWN`/`RUN` - the launcher's own job
+is just the one, near-instant `$CREPRC` call, with nothing to background.
+
+Retested section 61's exact failing scenario (`DROPBEAR_STARTUP.COM` ->
+listener -> real pubkey SSH login -> `vms_pty_spawn_loginout_pubkey()`):
+**no more `SS$_NOCHJIB`** - `SYS$PERSONA_ASSUME` now succeeds, since the
+listener has no sibling process in its job to conflict with. Confirmed via
+`SHOW SYSTEM`/`ACCOUNTING` during live testing, not just the absence of an
+error: the listener job genuinely has nothing else in it.
+
+**Fix 2: a second, different real blocker, found immediately after fixing
+the first.** With `SS$_NOCHJIB` gone, `$CREPRC` itself started succeeding,
+but the resulting `LOGINOUT` child exited within the same second it
+started, with zero session output ever reaching the SSH client - no error
+logged (`$CREPRC`'s own synchronous status genuinely was success).
+`ACCOUNTING/SINCE=TODAY` was the tool that found it: a `PROCESS
+INTERACTIVE TESTSSH ... 0001829A` record exactly matching the auth-success
+timestamp - decoded (`F$MESSAGE`) to `%RMS-E-PRV`, "insufficient privilege
+or file protection violation." Ruled out, directly, by re-running
+`probes_pty/pty_probe26.c` (already proven working) completely unchanged,
+including via the exact same `VMS_DETACH_LAUNCH` detached-process
+mechanism as the real listener now uses: it still worked perfectly,
+proving neither the persona mechanism nor "launched via
+`VMS_DETACH_LAUNCH`" was the problem - something was specific to
+`vms_pty.c`'s own code.
+
+Found it by direct comparison: `pty_probe26.c` calls
+`SYS$PERSONA_ASSUME` *before* its own `PTD$CREATE` - the pty device itself
+is created while already impersonating the target user. This port's real
+`vms_pty.c`, by contrast, creates the pty device once, early, in
+`vms_pty_create()` (shared infrastructure for both the password and
+pubkey paths, called at channel-open time - before dropbear even knows
+which auth method will end up being used), under the listener's own
+native `SYSTEM` identity - persona switching only happens much later,
+inside `vms_pty_spawn_loginout_pubkey()`, right before `$CREPRC`. So the
+device `LOGINOUT` is told to use as its own `SYS$INPUT`/`OUTPUT`/`ERROR`
+was created under a *different* identity than the one `LOGINOUT` itself
+now runs as - and whatever protection/ownership `PTD$CREATE` gives a fresh
+pty device by default doesn't carry over cleanly across that identity
+switch, producing the `RMS-E-PRV` the instant `LOGINOUT` tries to use it.
+
+**Fix**: factored `vms_pty_create()`'s `PTD$CREATE`/`SYS$GETDVIW` logic out
+into a reusable `create_pty_device()`, and `vms_pty_spawn_loginout_pubkey()`
+now calls `PTD$DELETE` on the old (`SYSTEM`-owned) channel and
+`create_pty_device()` again - getting a *fresh* device - right after
+`SYS$PERSONA_ASSUME` succeeds, before `$CREPRC`. This exactly matches
+`pty_probe26.c`'s already-proven order (persona first, then the device).
+The dropbear-visible pty handle (`VmsPty *`, its ring buffers, its
+self-pipe) doesn't change at all - only `pty->chan`/`pty->devname` get
+replaced, transparently, before the one `$CREPRC` call that needs them.
+
+**Verified completely end to end**, via a real `ssh -tt` client
+(`pexpect`-driven, `TESTSSH`, fresh RSA keypair): pubkey authentication
+succeeds; **no VMS password prompt of any kind**; a genuine `$` DCL prompt
+arrives; `SHOW TIME` sent and its real output received; `LOGOUT` sent and
+the real VMS session-termination accounting block (`TESTSSH job
+terminated at ...`) received back over the SSH channel. This is the
+complete, working feature PORTING.md section 60 set out to build.
+`TESTSSH` disabled again (`/FLAGS=DISUSER`) afterward, per standing
+project convention.
+
+## 63. Researched whether the pubkey path's mechanism generalizes to password
+auth (retry/lockout handling) - real finding, genuinely undocumented, not
+implemented (2026-12-11)
+
+Charles asked whether the persona-based mechanism proven in sections 60-62
+could also improve the *password*-auth path: today, each password guess a
+real SSH client sends has to spawn a whole interactive `LOGINOUT`
+(`PRC$M_INTER`) just to find out if it was right, which is slow and makes
+clean per-attempt retry/lockout handling inside Dropbear awkward. The
+question was whether VMS has an in-process way to verify a password (with
+real break-in evasion/grace-login/expiry handling) without spawning anything.
+
+**Real finding: it does, and it's documented - but apparently only on
+Alpha/Itanium/x86, not VAX.** OpenVMS's actual mechanism for this is the ACME
+(Authentication and Credential Management Extensions) subsystem's `$ACM`/
+`$ACMW` system service - confirmed from this port's own earlier research
+(the ACME Developer's Guide, fetched and `pdftotext`-extracted locally since
+WebFetch couldn't parse the PDF directly) that **`LOGINOUT` itself is an ACM
+client and calls `SYS$ACM[W]`** for exactly this: the VMS ACME agent behind
+it is what actually implements break-in evasion, intrusion-database checks,
+grace logins, and password expiry - none of that logic lives in `LOGINOUT`
+itself. A function like `ACME$_FC_AUTHENTICATE_PRINCIPAL` with item codes for
+the principal name/password, and `ACME$_PERSONA_HANDLE_OUT`, can even hand
+back a ready-to-use persona directly from the authentication call itself.
+Failure reporting is privilege-gated: non-privileged callers only ever see
+the generic `ACME$_AUTHFAILURE`; the real reason (`ACME$_INVALIDPWD`,
+`ACME$_ACCOUNTLOCK`, `ACME$_INTRUDER`, etc.) is only visible via
+`ACMESB$L_SECONDARY_STATUS` to a caller with `SECURITY` privilege - and the
+real listener (`DROPBEAR_SSH`) already runs with a full `SYSTEM`-equivalent
+privilege mask (confirmed in section 62's verification), so that gate isn't
+actually a blocker here.
+
+**But this VAX doesn't have `$ACM` at all.** A link-only probe
+(`probe_acm_link.c`, referencing `SYS$ACM`/`SYS$ACMW` by address, never
+calling them) got `%LINK-W-NUDFSYMS, 2 undefined symbols` for exactly those
+two - genuinely unresolvable on this system, not just undocumented. A web
+search turned up a secondhand claim (an HP engineer on a VMS community
+forum) that ACME was never ported to VAX at all, consistent with this.
+
+**A different, older trio of services does exist on this VAX** -
+`SYS$LOGON`/`SYS$LOGONW`, `SYS$AUTHENTICATE`/`SYS$AUTHENTICATEW`, and
+`SYS$SET_PASSWORD` all resolved cleanly in the same link-only probe (no
+`NUDFSYMS` for any of them). `SYS$STARLET_C.TLB(ACMEDEF)`, extracted for
+real from this VAX (not guessed), literally says in its header comment:
+"Definitions for the `$AUTHENTICATE[W]`, `$LOGON[W]`, and `$SET_PASSWORD[W]`
+system services" and gives real function codes
+(`ACME$_MAP_TO_USERNAME` = 1, `ACME$_VERIFY_PASSWORD_ONLY` = 2) and item
+codes (`ACME$_USERID`, `ACME$_PASSWORD`, `ACME$_DOMAIN`,
+`ACME$_VALIDATE_ONLY`, `ACME$_REASON_CODE`, `ACME$_UAF_RECORD_LOCKED`, etc.)
+- these look like exactly the right, simpler, non-dialogue front end for a
+single username+password check, predating/parallel to generic `$ACM`.
+
+**Where this stalled: no calling sequence anywhere reachable.** Checked, in
+order: the real extracted header (gives item/function codes but no C
+prototype - these aren't declared anywhere a DEC C program would normally
+get them from); `SYS$LIBRARY:STARLET.MLB` (the VAX MACRO-32 call-macro
+library, which for every other system service this port has used spells out
+the argument list positionally - `$LOGON`/`$AUTHENTICATE`/`$SET_PASSWORD`
+have **no macro entry at all**, `%LIBRAR-E-LOOKUPERR` on all three); the
+OpenVMS System Services Reference Manual (checked a VMS 7.1-era mirror
+covering the correct alphabetical ranges for all three names - none present;
+also checked the current VSI edition covering A-GETUAI, which doesn't have
+them either, and the ACME Developer's Guide, which only documents generic
+`$ACM`, never this trio). Two more mirror fetches (an OpenVMS 7.3-specific
+New Features manual, specifically mirrored under a VAX docs path) hit a dead
+host (`ECONNREFUSED` on both IPv4 and IPv6) rather than giving an answer
+either way.
+
+**Conclusion, not acted on further:** this is probably the architecturally
+right direction in principle (real break-in evasion/grace-login handling,
+no process spawned per guess), but the exact argument order/types for
+`SYS$LOGONW` on this specific VAX build is genuinely undocumented anywhere
+checked, and a linkable symbol is not evidence the call is actually
+implemented/safe to use on VAX (consistent with the ACME-not-ported-to-VAX
+claim: possibly a vestigial symbol-table entry rather than a working
+service). Per this project's standing rule, not guessing a syscall signature
+against a service this obscure - stopped here rather than build something
+untested against production. **Still open**, if ever revisited: either find
+real documentation for this specific trio (a VMS 7.3 VAX-specific "New
+Features"/security manual not yet reached), or empirically probe it in a
+disposable, throwaway standalone program (not wired into the real server)
+and read back what VMS itself reports about the call (argument-count/access
+violations) rather than guessing blind.
+
+## 64. Did the empirical probing - `SYS$AUTHENTICATEW` is a dead stub,
+`SYS$LOGONW`'s shell is real but its password check isn't, on this VAX
+(2026-12-11)
+
+Charles asked to go ahead and actually probe this empirically, since no
+documentation for the `$LOGON`/`$AUTHENTICATE`/`$SET_PASSWORD` trio (section
+63) could be found anywhere reachable. Used a disposable standalone
+program (`probe_logon_argcount.c`, never wired into the real server),
+against the throwaway `TESTSSH` account, with a deliberately **wrong**
+placeholder password string - never TESTSSH's real one, per the standing
+rule.
+
+**Method (safe by VMS's own design, not a guess):** the VMS calling
+standard validates a system service's argument *count* in the dispatch
+layer, before the body ever touches a pointer - so calling with too few
+arguments is guaranteed to return a clean `SS$_INSFARG`, never crash or
+touch SYSUAF. Called each candidate service with 0-7 zero-valued longwords
+and watched for the status to change from "too few args" to something else.
+
+- **`SYS$AUTHENTICATEW` returns `%SYSTEM-E-UNSUPPORTED` unconditionally**,
+  at every argument count from 0 to 7, including 0. It never even gets as
+  far as counting arguments - a dead stub on this VAX. Matches the
+  secondhand "ACME not ported to VAX" claim from section 63, at least for
+  this entry point.
+- **`SYS$LOGONW` is real**: 0-2 args gives `SS$_INSFARG`; 3+ args gives
+  `SS$_BADPARAM` (with null pointers) - so it has a genuine argument-count
+  floor of 3, and it's actually parsing what it's given, not stubbed out.
+
+**Found the argument order** by building a real, standard 4-field item
+list (`{buflen, itmcode, bufaddr, retlenaddr}`, same shape as every other
+item list in this port) with `ACME$_USERID`/`ACME$_PASSWORD`, and trying
+every ordering of `(itmlst, iosb, func)` as the three arguments. Only
+`SYS$LOGONW(iosb, func, itmlst)` got past `SS$_BADPARAM`. Confirmed `func`
+is really in the middle slot by varying its value with that ordering fixed:
+`func=0` and `func=99` both gave `SS$_BADPARAM` (out of range); `func=3`
+(`ACME$_MAX_FUNCTION_CODE`, one past the last legal value) also gave
+`SS$_BADPARAM`; `func=1` (`ACME$_MAP_TO_USERNAME`) gave a *different*,
+specific error, `%SYSTEM-F-BADITMCOD` (our item list is valid for
+`VERIFY_PASSWORD_ONLY` but not for this function, which needs different
+items like `ACME$_OUTPUT_VMS_USERNAME`) - a function-code-sensitive error is
+exactly what a real dispatcher does, not a stub. `func=2`
+(`ACME$_VERIFY_PASSWORD_ONLY`, the one actually wanted) returned
+`SS$_NORMAL`.
+
+**But that success is fake.** `iosb` was never written (stayed `0,0`)
+despite being accepted as an argument position. More decisively: re-ran the
+identical call against `NOSUCHACCT99`, a username that doesn't exist in
+SYSUAF at all - **still `SS$_NORMAL`**, with the same untouched zeroed
+`iosb`. A real password-verification function cannot return success for a
+nonexistent account. `SYSUAF`'s own `Login Fails` counter for `TESTSSH`
+and `SHOW INTRUSION` were checked before and after all of this: unchanged
+(`0`, no records) - confirms the probing itself was safe (no real
+credential check, no counter side effects, nothing to clean up), but also
+confirms the opposite of what was hoped: **the outer argument/item-list
+dispatch for `SYS$LOGONW` is real and working on this VAX, but the actual
+`ACME$_VERIFY_PASSWORD_ONLY` body behind it is not - it's a no-op that
+reports success unconditionally once the shell-level parsing succeeds,**
+consistent with ACME's real backend never having been completed for VAX
+even where its front-end entry points exist.
+
+**Conclusion: this path is not viable here, full stop - not a documentation
+gap, a capability gap.** Even with the real argument shape now known
+(`SYS$LOGONW(acmesb_or_iosb, func, itmlst)`, 3 args minimum), the service
+cannot be used to verify a VMS password on this specific VAX VMS 7.3
+build, because the function that would do the checking doesn't actually
+check anything. The current password-auth path (spawning a real,
+interactive `LOGINOUT` per attempt) stays as-is; there's no safer/faster
+in-process alternative available on this platform. Scratch probe
+directories (`DUA1:[ACMPROBE]`, `DUA1:[BUILD]`) deleted from the VAX
+afterward.
+
+## 65. Real SSH password auth implemented and verified end to end, including
+a genuine wrong-then-right retry (2026-12-11)
+
+Section 64 closed the door on an in-process VMS password check. Charles then
+asked the sharper question directly: with that dead end, can the project
+still fix password auth so retries work correctly? Re-reading this port's
+own `localoptions.h` turned up the real reframe: `DROPBEAR_SVR_PASSWORD_AUTH`
+was `0` - real SSH-protocol password authentication was never wired up on
+this port at all. The "Bug A" retry limitation documented back in sections
+28/37-38 belongs to a completely different, now-mostly-dead code path:
+`vms_pty_start()`'s old live-interactive-`LOGINOUT`-in-the-terminal
+mechanism, which only ever runs *after* SSH auth (pubkey, the only method
+ever enabled) has already succeeded, to establish the session's VMS
+identity. Since section 60's persona-based pubkey mechanism already gives
+the correct identity with zero VMS password involved, that old path has had
+nothing left to do on any real connection for a while now.
+
+That reframing opened a much simpler design than anything ACME-shaped:
+verify each individual SSH password attempt via a disposable, one-shot
+`LOGINOUT.EXE` spawn, reusing the exact mechanism already proven in sections
+55-57 (pre-staging `username\rpassword\r` before `Username:` even appears,
+to sidestep Bug A's live-typing timing problem) - but spawned fresh per
+*attempt*, not per *connection*. Each attempt only ever has to get through
+one first "Username:" prompt, so Bug A's live-retry exposure never comes up
+at all. Dropbear's own generic `svr-auth.c` already handles retries,
+`maxauthtries`, and failure-delay compensation across any auth method - once
+each attempt gets a real yes/no, SSH's normal "Permission denied, please try
+again" client-side retry behaviour comes for free.
+
+**Implementation.** `vms/vms_pty.c` gained `vms_verify_password(username,
+password)`: creates a pty (`vms_pty_create()`), spawns a real `LOGINOUT` on
+it pre-staged with the given credentials (the existing file-static
+`vms_pty_spawn_loginout()`), then polls (`select()`, 15s timeout) scanning
+incoming bytes (`bytes_contain_ci()` - the NUL-safe scanner from section 55,
+since VMS's terminal driver still inserts a stray NUL right before real
+prompt text) for a genuine `"$ "` DCL prompt (success) vs `"authorization
+failure"` or EOF/timeout (failure), then unconditionally tears the process
+down (`PTD$DELETE`) either way. `src/svr-authpasswd.c` (`#ifdef __VMS`)
+calls this in place of the usual `crypt()` comparison;
+`vms/localoptions.h` now sets `DROPBEAR_SVR_PASSWORD_AUTH 1`.
+`src/sysoptions.h`'s build-time `#error` demanding `HAVE_CRYPT` for password
+auth got a `&& !defined(__VMS)` exception - this VMS build never calls
+`crypt()` at all, by design.
+
+**First bug found by testing, not by reasoning: the double-login
+regression.** The very first full end-to-end test (`ssh` via `pexpect`,
+wrong password then the real one) correctly rejected the wrong password
+with a clean `Permission denied, please try again.` from the real SSH
+client - but the *real* password's attempt then hit a second, visible
+`Username:`/`Password:` exchange before reaching a shell. Root cause: once
+SSH auth succeeds, `svr-chansession.c`'s `ptycommand()` decides how to spawn
+the real session's `LOGINOUT` by checking only
+`ses.authstate.vms_auth_via_pubkey` - false for a password-authenticated
+session, so it fell through to the *old* `vms_pty_start()`, which runs its
+own synthetic Username:/Password: collector a second time. This is exactly
+the "double login" problem pubkey auth was built to avoid (section 60) -
+password auth had just reintroduced it, because nothing told the channel
+code that SSH-level password verification had *also* already happened for
+real.
+
+**Fix: carry the verified password from auth to channel-open, used once.**
+Added `ses.authstate.vms_verified_password` (`auth.h`, `#ifdef __VMS`,
+alongside the existing `vms_auth_via_pubkey`), set in
+`svr_auth_password()`'s success branch (duplicated via `m_strdup()` *before*
+the existing `m_burn()`/`m_free()` of the original buffer - this is the only
+place this port ever holds the real plaintext password). `ptycommand()`
+gained a new branch, checked after the pubkey one: if a verified password is
+present, call a new `vms_pty_start_password(pty, username, password)`
+(`vms_pty.c`/`.h`, modeled directly on the shape of
+`vms_pty_start_pubkey()`) that spawns the real session's `LOGINOUT` directly
+via `vms_pty_spawn_loginout()` with those exact credentials - no synthetic
+collector involved a second time - then the password is immediately
+`m_burn()`+`m_free()`'d and the field cleared, the moment it's used. Defensive
+cleanup mirrors every other authstate field: freed in `recv_msg_userauth_request()`'s
+per-request reset (should always be NULL there already) and in
+`common-session.c`'s final session teardown (only reachable if a connection
+authenticates via password and then disconnects before ever opening a
+channel). `vms_pty_start()` itself is left in place, unmodified - with both
+auth methods now routed around it, it's effectively dead code, but removing
+it wasn't needed for this fix and is a separate cleanup.
+
+One cosmetic note, not a bug: the fresh per-session `LOGINOUT` that
+`vms_pty_start_password()` spawns still prints its own real `Username:
+testssh` / `Password:` prompt text over the channel as it consumes the
+pre-staged credentials (unlike the pubkey path, which never shows any
+dialog at all, because persona-assume skips straight to a shell). This is
+`LOGINOUT` printing its normal prompts before reading each field regardless
+of whether the read resolves instantly from pre-staged input - harmless
+(the credentials are already known-good; nothing is actually waited on or
+typed live) but visibly different from pubkey auth's clean jump straight to
+a banner. Left as-is; a quieter version of this path is a possible future
+cleanup, not a correctness issue.
+
+**Verified end to end on the real VAX**, using the disposable `TESTSSH`
+account (`vms/test/test_password_login.py`, via `pexpect`). Charles gave
+explicit, scoped sign-off to set and know `TESTSSH`'s own password directly
+for this (`MCR AUTHORIZE MODIFY TESTSSH/PASSWORD=...`) rather than going
+through the usual env-var handoff - the same precedent as section 27's
+original exception, re-confirmed here. Real `ssh` client, real network path
+through the host's NAT forward:
+
+1. A deliberately wrong password got a clean, standard SSH-protocol-level
+   reject - `Permission denied, please try again.` - with the *client
+   itself* re-prompting for another attempt, indistinguishable from any real
+   SSH server. `TESTSSH`'s own `Login Fails` counter went from 0 to 1 for
+   real (genuine VMS break-in-evasion accounting, not a stub), and no
+   `LOGINOUT` process was left running afterward.
+2. The real password, sent as the client's second attempt, was accepted:
+   reached a genuine `$` DCL prompt (banner text and all), ran `SHOW TIME`
+   successfully, and `LOGOUT` cleanly ended the session. `Login Fails` reset
+   to `0` on the successful login - VMS's own normal behaviour, for free.
+
+No manual intervention, no stuck processes, and the listener (restarted
+once to pick up the relinked binary, per the usual `DROPBEAR_SSH_STARTED`
+guard-logical dance) sat idle (`LEF`, flat CPU) between and after both
+attempts. This is the first time this port has ever supported SSH password
+authentication with correct accept/reject-and-retry semantics - the
+original question that started sections 63-65 ("can incorrect-password
+retry be handled correctly") is answered **yes**, just not via the ACME
+avenue originally asked about. `TESTSSH` disabled again
+(`/FLAGS=DISUSER`) afterward.
+
+## 66. Multi-session research: socket handoff to a detached worker proven
+possible, but `select()` on the handed-off fd is fundamentally broken -
+not a socket-specific problem (2026-12-12)
+
+Charles asked directly what's left to call this a "real" SSH server, and
+confirmed a prioritized plan: multi-session support first (this port still
+serves exactly one connection at a time, `NON_INETD_MODE`/`DEBUG_NOFORK`,
+restarted by an external DCL loop after each one), then the smaller
+correctness/completeness gaps, then speed work last. This section covers
+the first research pass on multi-session support, using disposable
+standalone probes (`DUA1:[SOCKPROBE]`, deleted afterward) - no dropbear
+code touched yet.
+
+**The idea.** Keep the listener's own `accept()` loop exactly as it works
+today (proven, unchanged), but instead of running the whole SSH session
+inline and exiting, detach-launch a worker process per connection (reusing
+the already-proven `SYS$CREPRC(PRC$M_DETACH)` mechanism `vms_detach_launch.c`
+already uses for the listener itself) and loop back to `accept()`
+immediately for the next client - concurrency without ever needing a real
+`fork()`.
+
+**Step 1 confirmed: an accepted socket has a real, nameable VMS device.**
+`decc$get_sdc()` (documented in VSI's TCP/IP Services sockets manual)
+returns the real OpenVMS I/O channel behind a socket descriptor;
+`SYS$GETDVIW(DVI$_DEVNAM)` on that channel returned a real device name
+(`_BG9356:`-style) for a genuinely `accept()`ed connection.
+
+**Step 2 confirmed: a *different* process can open that device name and
+get the real data.** A separate subprocess, given only the device name (via
+a job logical, `SYS$ASSIGN` + `$QIO` `IO$_READVBLK`), read the exact byte a
+client had written to the socket - which the original accepting process had
+deliberately left unread. Proves the device name is a real, independently
+attachable handle to the live connection, not just a label.
+
+**Step 3 confirmed: this works across a genuinely detached process (a
+different job), using plain I/O redirection - no special VMS calls needed
+in the worker at all.** `SYS$CREPRC`'s `input`/`output`/`error` parameters,
+set to the socket's device name (exactly how `vms_pty.c` already redirects
+a spawned `LOGINOUT`'s I/O to a pty), handed a brand-new detached process
+a live, full-duplex connection to the client. A trivial worker using
+nothing but plain CRTL `read()`/`write()` on fd 0/1 read a byte the client
+sent and wrote a reply - which the client received for real, over the
+actual network socket. This is the core mechanism the whole multi-session
+design depends on, and it works.
+
+**Step 4: the actual blocker. `select()` fails `ENOTSOCK` on the handed-off
+fd in the worker - and it's not about sockets specifically.** Dropbear's
+entire event loop (session code, channel multiplexing, the pty self-pipe
+trick from sections 16-17) depends on `select()` multiplexing several fds
+at once inside a single process. Tested directly: in the detached worker,
+`decc$get_sdc(0)` returns `0` (the CRTL's socket layer doesn't recognize
+this fd as a socket it knows about) and `select()` on fd 0 fails with
+`errno=38` (`ENOTSOCK`). This reproduces section 19's original finding from
+a different angle, but the real surprise came from the control test: **the
+identical failure happens for a plain VMS mailbox** handed to a detached
+worker the exact same way (`SYS$CREMBX` + the same `SYS$CREPRC` I/O
+redirection, same worker binary, same `select()` call) - a mailbox is not a
+socket at all, so this rules out "sockets specifically don't survive this
+handoff" as the explanation. **The real constraint: on this platform,
+`select()` only ever works on a socket descriptor that *this exact
+process* created itself via its own `socket()`/`accept()` call** - it is
+not a general-purpose multi-fd multiplexer the way Unix `select()` is, and
+no I/O-redirection trick changes that, because the limitation is in what
+`select()` is willing to operate on at all, not in whether the fd carries
+real data (plain blocking `read()`/`write()` worked perfectly in every one
+of these tests - only `select()`/`getsockname()`/`decc$get_sdc()` fail).
+
+**What this rules out:** a detached worker cannot run dropbear's existing,
+`select()`-based event loop unmodified on a handed-off connection, no
+matter what kind of device carries it (socket or mailbox) or how it's
+redirected. This isn't a bug to fix in the handoff mechanism - the handoff
+itself works fine for a plain byte stream; it's a hard platform fact about
+what `select()` is for here.
+
+**What's still viable, not yet designed or attempted:** the listener
+process is the only place `select()` is guaranteed to work (it already
+owns every socket it ever calls `select()` on, since it created each one
+itself via its own `accept()`) - so a workable design keeps *all*
+`select()`/socket activity inside the listener, which relays bytes between
+each client's real socket and a private mailbox pair for that connection,
+while a detached worker per connection does the actual SSH session,
+reading/writing only its own mailbox fds with plain blocking I/O. The
+worker still needs to multiplex two independent async sources, though
+(the network mailbox and the existing pty self-pipe) - without `select()`
+available to it, that means replacing dropbear's `select()`-driven core
+loop inside the worker with VMS's older asynchronous-QIO-plus-AST model
+(`SYS$HIBER`/`SYS$WAKE`, the pre-self-pipe design this project used before
+sections 16-17 introduced the `select()`-based trick) driven by two sets of
+completion ASTs instead of one. This is a materially bigger change than
+anything attempted in this port so far - it touches dropbear's shared,
+non-`#ifdef __VMS` core event loop (`common-channel.c`, `svr-session.c`),
+not just VMS-specific files - and is a decision point for Charles before
+any of it gets built. Scratch probe directory `DUA1:[SOCKPROBE]` deleted
+from the VAX afterward.
+
+## 67. Multi-session support implemented and verified end to end with real
+concurrent SSH clients - a smaller design than section 66's own proposal,
+needing zero changes to any shared dropbear code (2026-12-12)
+
+Section 66 left two options: live with single-session service a while
+longer, or build the AST/`SYS$HIBER`-driven event-loop replacement it
+sketched - a "materially bigger change...touches dropbear's shared,
+non-`#ifdef __VMS` core event loop" change Charles would need to sign off
+on before any of it got built. Before taking that to him, one more probe
+asked a narrower question the previous research hadn't isolated: section
+66's own finding was "select() only works on a socket this exact process
+created itself via its own socket()/accept() call" - but every failing
+test so far handed a fd to the worker via `SYS$CREPRC` I/O redirection
+(stdin/stdout set at image activation). Does the same failure hold if the
+WORKER itself calls `connect()`, in its own code, after it's already
+running - the "process creates its own socket" case the rule says should
+work?
+
+**Tested directly, on the real VAX:** a listener opens a throwaway TCP
+listening socket on `127.0.0.1` (an ephemeral port), detach-launches a
+worker, and the worker - with no fd handed to it at all - connects() to
+that port itself. Result: `decc$get_sdc()` returns a real, nonzero channel,
+`getsockname()` succeeds, and `select()` returns normally
+(`probe_relay_worker.c`'s debug log: `decc$get_sdc(sock) = 160`,
+`getsockname rc=0`, `select() rc=1 ... FD_ISSET=16`) - working exactly like
+section 20's "a socket this process creates and accepts itself" case, with
+no AST/HIBER rewrite needed anywhere. The distinguishing factor was never
+"handed off vs. not" in the handoff-mechanism sense - it's specifically
+whether the fd came from this process's own socket API call *after* it
+started running, vs. being wired in before `main()` ever got control
+(CREPRC I/O redirection, or UCX's auxiliary-server dispatch). A worker that
+does its own `connect()` sidesteps the whole problem.
+
+**The design built on that finding - no shared dropbear code touched:**
+the listener's `accept()` loop (`svr-main.c`, `main_noinetd()`) still
+accepts the real client connection itself, same as always. Instead of
+running the session inline (today's single-connection design) it now: (1)
+opens a loopback TCP listening socket on `127.0.0.1:0` (an OS-assigned
+ephemeral port), (2) detach-launches another copy of `DROPBEAR.EXE` as a
+worker (`vms_relay_launch_worker()`, reusing `SYS$CREPRC(PRC$M_DETACH)`,
+the same mechanism `vms_detach_launch.c` already uses for the listener
+itself), (3) accepts the worker's own loopback connection back (bounded by
+a 15s `select()` timeout - process creation is fast, not the multi-minute
+handshake), and (4) from then on just relays raw bytes between the real
+client socket and the loopback socket, folded into the listener's own
+existing `select()` loop alongside the main listening socket - so the
+listener is never blocked and free to accept new connections (and pump
+existing relays) while any number of sessions are in progress. The worker,
+on the other side of the loopback socket, runs `svr_session()` completely
+unmodified - from its point of view this is just a normal self-created
+socket, so the whole of `common-channel.c`/`common-session.c`/
+`svr-session.c` needed zero changes. Only `svr-main.c`'s existing
+`#ifdef __VMS` block (already VMS-specific) grew the relay bookkeeping,
+plus one new small file pair, `vms/vms_relay.c`/`.h`.
+
+**Passing the port number to the worker, without job logicals:**
+`SYS$CREPRC` gives a new process no argv, and - found the hard way, this
+session - no usable job logical either: `PRC$M_DETACH` creates a genuinely
+separate job, so a logical the listener sets in `LNM$JOB` simply isn't
+there for the worker to read (`SYS$TRNLNM` came back `SS$_NOLOGNAM` in an
+early version of this design that tried exactly that). Fixed by encoding
+the port directly in the worker's own process name instead (`"SSHWxxxx"`,
+`xxxx` = 4 hex digits - a 16-bit port always fits exactly) - `SYS$CREPRC`
+takes a process name as a plain argument, and the worker reads its own
+back via `LIB$GETJPI(JPI$_PRCNAM)` (list value 796, extracted from
+`<jpidef.h>` on the VAX rather than guessed, this session's own test
+program also confirming `LIB$GETJPI`'s string-output calling convention
+before relying on it for real). This is naturally race-free for any number
+of concurrent connections, since VMS process names are unique system-wide
+- no shared state between connections at all.
+
+**Verified end to end on the real VAX, repeatedly:** `SHOW SYSTEM` while
+two sessions were deliberately held open at once showed the listener
+(`DROPBEAR_SSH`) plus two independent worker processes with their ports
+encoded in their own names (`SSHWC94A`, `SSHWC94E`), both accumulating real
+CPU time concurrently (14.2s and 12.7s and climbing in the same snapshot) -
+genuinely parallel work, not one blocking the other. A raw-socket test
+opened connection 1, left it open, then opened connection 2 and got its
+banner in 0.21s while connection 1 was still live - under the old design
+the listener couldn't even `accept()` a second connection until the first
+one's entire process had exited, so this is the actual capability gap
+being closed, not just a speed measurement. Two real `ssh` clients (OpenSSH
+9.6, `BatchMode=yes`, no password ever sent, per this project's standing
+rule) run at the same time both independently completed version exchange
+and `KEXINIT` negotiation and moved on to the slow RSA/DH math
+concurrently - confirmed repeatable across two separate runs (one run hit
+a "banner exchange" timeout that didn't reproduce on retry once the system
+was quiescent again; not chased further, flagged here rather than ignored).
+
+**Known, deliberate simplifications, not correctness gaps:** the original
+per-source-IP unauthenticated-connection throttle (`MAX_UNAUTH_PER_IP`,
+tracked via the pre-fork `childpipes[]`/`preauth_addrs[]` arrays) isn't
+replicated for the new worker path - VMS now caps total concurrent
+sessions (`VMS_MAX_RELAYS`, reusing `MAX_UNAUTH_CLIENTS` as the limit)
+instead of the finer-grained original. This is strictly more concurrency
+than the single-connection status quo it replaces, not a new weakness, but
+isn't the same protection the non-VMS fork path still has - worth
+revisiting if this port is ever exposed somewhere less contained than this
+project's own emulated VAX. `svr_session()`'s `childpipe` argument is
+passed as `-1` for every worker (that mechanism supported the
+now-unused-on-VMS per-IP throttle); `m_close(-1)` in `svr-auth.c` is
+already a documented-safe no-op, confirmed by reading the code rather than
+assumed.
+
+**Files:** `vms/vms_relay.c`/`.h` (new - the two small VMS-specific
+primitives: launching a worker, and a worker discovering its own port);
+`src/svr-main.c` (`#ifdef __VMS`-gated additions only: relay-pair tracking
+array, the byte-shuffling pump folded into the existing `select()` loop,
+and the new connection-acceptance path that launches a worker instead of
+calling `svr_session()` inline; the non-VMS fork-based path is unchanged,
+gated under the matching `#else`); `vms/lists/dropbear_server.txt`,
+`vms/stage_server.sh`, `vms/build_server.com` (build plumbing for the new
+file). Linux build rebuilt and smoke-tested clean after the `svr-main.c`
+edit (no warnings at all, confirming the `#ifdef __VMS` isolation). Full
+47-file VMS server rebuild: 0 compile failures (only the same harmless
+`PTRMISMATCH1`/`UNSTRUCTMEM` warnings this codebase already tolerates
+throughout); link: 0 errors (only the same pre-existing `MULPSC`/`WRNERS`
+warnings). Scratch probe files (`probe_relay_listener.c`/
+`probe_relay_worker.c`, `DUA1:[SOCKPROBE]`) deleted from the VAX afterward.
+
+**Still open for a later pass, not attempted here:** the per-IP throttle
+gap just above; graceful handling of `VMS_MAX_RELAYS` being reached
+(currently a hard rejection with no retry/backoff signalling to the
+client); and everything already on the list from sections 17-20 that
+multi-session support doesn't touch (real exit-status propagation,
+non-pty `exec`, the write-retry busy-loop, terminal resize). Per Charles's
+confirmed ordering, the next phase is those smaller correctness gaps, with
+speed work last.
+
+## 68. Phase 2: gap sweep - window resize implemented and verified, three
+items turned out already resolved or already adequately documented, one
+(non-pty `exec`) found to be disproportionately large and held for
+Charles's scoping decision (2026-12-12)
+
+Working through Charles's confirmed Phase 2 list (the smaller correctness
+gaps, minimal fixes only, before any speed work):
+
+**Window resize (`IO$_SETMODE`): implemented and working.** Flagged
+unimplemented since section 17. A standalone probe (mirroring section 39's
+own `$QIO`-on-a-`PTD$CREATE`-channel finding, which was chasing an
+unrelated and long-since-fixed stall at the time) confirmed directly:
+`SYS$QIOW` with the real `IO$_SETMODE` function code (35) and an updated
+`vms_tt_chars` buffer succeeds on a live pty channel, and a following
+`IO$_SENSEMODE` reads back the new `tt_page_width`/`tt_length` correctly
+(tested changing 80x24 to 132x43, got exactly that back). Added
+`vms_pty_set_winsize()` (`vms/vms_pty.c`/`.h`) and wired it into
+`sessionwinchange()` (`src/svr-chansession.c`), replacing the old
+payload-consumed-but-ignored no-op. The characteristics buffer's other
+fields (class/type/characteristics/extended) are resent unchanged each
+time, matching `create_pty_device()`'s own values - `IO$_SETMODE` replaces
+the whole buffer, not a partial field. `termw`/`termh` (pixel dimensions)
+are still ignored, matching VMS's terminal characteristics model (and the
+Unix side's own practical behaviour - `pty_change_window_size()` ignores
+them too). Every real interactive login already exercises this path once
+(`sessionpty()` always calls `sessionwinchange()` with the client's
+initial terminal size, not just on a later resize), so this is covered by
+ordinary use, not only an explicit resize action - a full live end-to-end
+test with an actual mid-session resize signal needs a real credentialed
+login (`TESTSSH`, via `vms/test/real_login_repro.py`) that only Charles
+can run (the password lives in his own env var, never this session's to
+read), so that specific scenario is left for him to confirm; the
+underlying mechanism itself is independently proven by the standalone
+probe before integration, same as every other VMS primitive in this port.
+
+**Write-retry busy-loop: already fixed, no action needed.** This was on
+Charles's gap list from the older section 17/21 write-up, but section 35
+(2026-12-04) already found and fixed the real busy-loop
+(`vms_pty_write_ready()`, wired into `common-channel.c`'s
+`setchannelfds()`) - confirmed still present and wired in by reading the
+current code before doing anything. Stale item, not a real remaining gap.
+
+**Boot-time auto-start: already has a working, documented workaround.**
+Sections 23-27 root-caused this to something about `SYSTARTUP_VMS.COM`'s
+own process context (never fully identified) and worked around it by
+triggering from `SYLOGIN.COM` instead (satisfied automatically by
+`vaxctl start`'s own first login). This session used that exact path to
+relaunch the listener twice (for sections 67 and 68's rebuilds) without
+any manual intervention beyond the one `VMS_DETACH_LAUNCH` invocation
+`DROPBEAR_STARTUP.COM` already does automatically - still working as
+designed. The original kernel-level root cause remains unidentified, but
+per Charles's own instruction this item only needed flagging, not
+necessarily resolving - already true going into this session.
+
+**Exit-status propagation: real research done, confirmed genuinely hard,
+no low-risk fix found.** The current nominal-success-only status
+(`sesscheckclose()`, PORTING.md section 17) was always known-incomplete.
+Tried the obvious mechanism directly: `LIB$GETJPI(JPI$_FINALEXC)` on a
+just-exited detached process's pid, polled once a second for 20s. Result:
+the pid falls out of VMS's process table (`SS$_NONEXPR`) within one
+second of exit, with `JPI$_FINALEXC` reading `0` even on the one
+successful poll before that - there's no VMS equivalent of a Unix
+zombie's exit status sitting around for an unrelated process (not a
+parent/child pair in VMS's own sense) to collect after the fact. A real
+fix would need a termination-notification mechanism established *before*
+the process exits (a termination mailbox is the standard VMS answer, but
+wiring one up, and then decoding LOGINOUT's own exit code into something
+meaningful rather than just "it exited", is a genuinely separate research
+effort, not a quick addition) - parked rather than attempted, since a
+half-correct version (e.g. capturing *that* something exited, still
+without a real status) adds complexity without actually closing the gap
+Charles asked about. Nominal status 0 remains in place; still an honestly
+flagged limitation, not silently accepted.
+
+**Security review (DH exponent / RSA-CRT tradeoffs): reviewed, already
+soundly documented, no changes needed.** Re-read section 9's own writeup
+with fresh eyes rather than assuming it's fine: `DROPBEAR_DH_PRIV_BITS 512`
+is *not* actually a weakening in practice - RFC 3526 §8 recommends ~224
+bits of exponent for group14, so 512 is already more than 2x that
+guidance (the "speed-up" here is specifically bounding exponent size
+relative to Dropbear's own *unbounded* default, not relative to any
+real-world security requirement). `DROPBEAR_RSA_CRT`'s fault-check
+(`s^e mod n == em` before releasing a signature) is the standard,
+accepted mitigation for the classic CRT-RSA fault attack, already
+implemented and tested (20/20 real logins, section 9). Both options stay
+off by default for the normal Linux build; only this port's own
+`vms/localoptions.h` turns them on. No residual concern found that isn't
+already either mitigated or explicitly documented as a conscious,
+justified tradeoff.
+
+**Non-pty command execution (`ssh host command`, no pty): researched,
+found to be a disproportionately large undertaking for a "minimal fix",
+held for Charles rather than either skipped or over-built.** The
+mechanism this port already has (`vms_pty_start`/`_pubkey`/`_password` in
+`vms/vms_pty.c`, ~1100 lines, sections 13-65) solves a problem non-pty
+exec doesn't actually have (an interactive terminal with a human typing)
+and doesn't solve the one it does have cleanly: VMS's own model has no
+clean separation between "the command DCL should run" and "this
+process's own stdin data stream" the way Unix's `argv` vs `stdin` split
+gives for free - `LOGINOUT`/`DCL` read *both* commands and interactive
+data from the same `SYS$INPUT`. A real fix needs either (a) a second
+async-QIO-plus-AST subsystem paralleling `vms_pty.c` but for plain
+mailboxes instead of `PTD$` (no `select()` on a mailbox either - same
+constraint as the socket case, confirmed back in section 66), or (b) some
+other scheme for getting the command text to `DCL` without consuming the
+same stream the command's own stdin needs - neither is a small addition,
+and guessing at a design here risks the kind of half-correct
+implementation this port's whole history argues against (see Bug A/B in
+sections 28-37 for what a rushed pty integration cost in debugging time).
+Deliberately not attempted this session - flagging the real scope instead
+of either skipping it silently or quietly building something large
+without sign-off, per this project's own \>5%-change rule. Real SFTP
+support remains out of scope regardless (Charles's own prior "Confirmed"),
+but plain non-pty command execution (`ssh host "SHOW TIME"`-style) would
+need this if pursued.
+
+**Files changed this section:** `vms/vms_pty.c`/`.h` (new
+`vms_pty_set_winsize()`), `src/svr-chansession.c` (`sessionwinchange()`
+wired to it). Linux build rebuilt clean (no changes to non-`__VMS` code
+at all - this is a pure `#ifdef __VMS` addition). Full 47-file VMS
+rebuild: 0 failures; link: 0 errors (same pre-existing warning set as
+section 67). Listener relaunched on the new build and multi-session
+support (section 67) re-verified unaffected.
+
+### Still open after this pass
+
+- Non-pty `exec` - needs Charles's direction on scope before any
+  implementation (see above).
+- Real exit-status propagation - researched, no viable minimal fix found;
+  nominal status 0 remains, honestly flagged.
+- A full live-login window-resize test (the mechanism itself is proven
+  standalone; an actual mid-session resize over a real authenticated
+  session needs `TESTSSH`'s password, which only Charles can supply).
+- Everything already on the list from section 67 that this pass didn't
+  touch (per-source-IP throttle granularity, graceful `VMS_MAX_RELAYS`
+  rejection).
+
+Per Charles's confirmed ordering, speed work (the handshake-timing gap and
+the MACRO-32 comba-loop rewrite, both from section 9's "explore" list)
+comes after Phase 2, once non-pty `exec`'s scope is settled.
+
+## 69. Phase 3 (speed): investigated the ≈32s-estimate-vs-3:48-measured gap -
+it doesn't reproduce; current real handshake timing is already healthy,
+so the MACRO-32 rewrite isn't needed right now (2026-12-12)
+
+Charles's confirmed ordering put speed work last, and asked to investigate
+the gap between section 9's ≈32s public-key-work estimate and section 20's
+real ≈3:48 measured handshake before deciding on the MACRO-32 rewrite
+(section 10). Did that investigation directly rather than guessing at a
+cause from the two old numbers alone:
+
+**Re-ran `vms/test/speed_test.c` on the current VAX** (same test section 9
+originally used, rebuilt and relinked against the current `CRYPTO.OLB` -
+nothing in it has changed since section 9, this just re-measures on
+today's emulator/host load): DH 512-bit exponent **5.0s** (was 9.7s), RSA-
+CRT sign total **6.75s** (was 12.4s) - both *faster* than the original
+section 9 numbers, giving `2×DH + RSA sign ≈ 16.8s`, not slower.
+
+**Timed a real, live handshake against the actual running listener** -
+`ssh -o PreferredAuthentications=none` against port 2222, no credentials
+needed (same technique section 20 itself used to reach `Permission
+denied` without any real account): **three consecutive runs measured
+18.5s, 19.0s, 19.2s** wall-clock, start to `Permission denied`. That's
+already in line with the `speed_test.c` estimate (16.8s math + a couple
+of seconds of real network/negotiation overhead) - **not** the 3:48
+(228s) section 20 reported.
+
+**Conclusion: the 7x gap section 20 saw doesn't reproduce today.**
+Likely explanation: section 20's one measurement was taken 2026-12-03,
+*before* sections 27-38's real bug-hunting session (2026-12-04) found and
+fixed several genuine busy-loops and mishandled-`EAGAIN` bugs in the
+channel/pty I/O path - plausible that whatever state the listener was in
+for that one historical run (freshly after the very first successful
+connection, possibly with some now-fixed inefficiency still active, or
+just unlucky host-level contention at that moment) doesn't reflect normal
+operation, and nothing about the *handshake* path itself (which runs
+before any channel/pty code even exists) was ever actually slow. Not
+chasing this further - a single historical data point that doesn't
+reproduce after extensive, unrelated correctness work isn't worth more
+investigation time, and the thing that matters (current, real,
+repeatedly-measured performance) is already answered directly above.
+
+**Decision on MACRO-32 (section 10): not doing it now.** Section 10's own
+written-out options said to ship speed-ups 1+2 and revisit MACRO-32 "only
+if real-hardware timing... still feels too slow" - current timing
+(≈19s per handshake on this emulator) is comfortably in the acceptable
+range that was always the actual goal, so the premise for taking on
+MACRO-32's extra risk (hand-written assembly touching every multiply/
+square in every signature and key exchange, per section 10's own
+assessment) isn't there. If a real MicroVAX 3900 (not the emulator) turns
+out meaningfully slower than this emulator once/if that's ever tested,
+revisit then - the groundwork (GCC's exact inefficiency, the `MP_28BIT`
+invariant that makes it safe to fix) is already written up in section 10
+and doesn't need redoing.
+
+**Files changed:** none - this was pure measurement, no code or config
+touched. `speed_test.c`'s object/exe cleaned up off the VAX afterward
+(the source stays, matching every other `vms/test/` file).
+
+### Phase 2/3 status after this pass
+
+Everything Charles asked for in Phase 2 (section 68) and Phase 3 (this
+section) is now either implemented, resolved, or researched and
+documented with a clear reason for not proceeding. The one item still
+genuinely open is **non-pty `exec`** (section 68), which needs Charles's
+own scoping decision before any implementation work.
+
+## 70. Non-pty `exec` research: the feared command-vs-stdin separation
+problem doesn't actually exist on VMS - proven with a standalone probe
+(2026-12-12)
+
+Charles asked specifically about non-pty `exec` (`ssh host command`, no
+interactive terminal) after confirming the real motivation is plain
+remote-command automation (not SFTP, already out of scope, and not port
+forwarding, which doesn't touch this code path at all - separate channel
+types). Section 68 had flagged this as disproportionately large, on the
+assumption that VMS has no clean way to separate "the command DCL should
+run" from "the data that command itself reads as its own stdin" the way
+Unix's `argv`-vs-`stdin` split gives for free. Tested that assumption
+directly instead of taking it on faith, since it turned out to be the
+one blocking the whole design.
+
+**Mechanism tested:** the same proven persona-create/assume pattern
+`vms_pty_spawn_loginout_pubkey()` already uses (sections 60-61) - no new
+VMS research needed there - but with two plain `SYS$CREMBX` mailboxes in
+place of a `PTD$CREATE` pty device (this is the standard VMS "batch
+style" process I/O redirection, not the interactive-terminal one; no
+`PTD$` calls at all, so none of sections 27-38's pty-specific echo/
+timeout bugs apply here). Real argument order for `SYS$CREMBX`
+(`prmflg, chan, maxmsg, bufquo, promsk, acmode, lognam, flags`) extracted
+from `SYS$LIBRARY:SYS$STARLET_C.TLB(STARLET)`, not guessed; mailbox
+device names discovered via the same `SYS$GETDVIW(DVI$_DEVNAM)` call the
+pty code already uses. `IMP$M_ASSUME_SECURITY` needed `<impdef.h>`
+(extracted from `DECC$RTLDEF.TLB`) explicitly included - the one new
+header this needed.
+
+**The actual test** (`probe_noptyexec.c`, against `TESTSSH`, cleaned up
+and disabled again afterward per standing practice): fed one continuous
+stream into the input mailbox - `SHOW TIME`, then `INQUIRE ANSWER
+"prompt"` (a command that itself reads a line from `SYS$INPUT` as part
+of its own execution - the exact scenario in question), then the answer
+data `hello-from-stdin-data` as the very next line, then a command using
+that answer, then `LOGOUT`. **Result: it all just works, in order,
+first try** - `SHOW TIME` ran, `INQUIRE` correctly read the following
+line as its answer (confirmed via the output: `GOT:
+HELLO-FROM-STDIN-DATA`), `LOGOUT` then ran and exited cleanly with normal
+VMS accounting output, closing the output mailbox (reliable EOF signal,
+`read()` returning 0 - same completion-detection approach
+`vms_pty_is_eof()` already uses, for the same reason: no real exit status
+is available either way, per section 68's exit-status research).
+Elapsed time for the whole exchange: **0.06s** - no hang, no timeout, none
+of the pty-specific stalls sections 27-38 spent so much effort on,
+because this path never touches `PTD$` at all.
+
+**Conclusion: the feared problem isn't real.** VMS's `SYS$INPUT`
+redirection has always worked this way (it's the same model classic
+`$ DECK`/inline-data DCL procedures and batch jobs rely on) - a command
+that reads its own input just continues reading from the same stream
+DCL itself read the command line from, with no special handling needed
+from this port's own code. The separation Unix's `argv`+`stdin` gives
+for free isn't needed on VMS because there's nothing to separate: one
+ordered byte stream, consumed in order by whichever program is currently
+reading it, is exactly SSH's own `exec` channel model too (command string
+up front in the channel request, then stdin data as ordinary channel
+data afterward) - they match naturally.
+
+**What a real implementation would need** (not done yet - this was
+explicitly research per Charles's own framing, not a go-ahead to build):
+
+1. A plain-mailbox analogue of `vms_pty.c`'s async read/write
+   machinery - same async-`$QIO`-plus-AST-chaining shape already proven
+   for `PTD$READ`/`WRITE`, just on `SYS$QIO`/mailbox channels instead
+   (mailboxes aren't `select()`-able any more than sockets-from-
+   `SYS$CREPRC`-handoff were, per section 66's finding - needs the same
+   self-pipe/loopback-socket trick already proven twice in this port).
+2. `noptycommand()` in `svr-chansession.c` wired to: persona-
+   create/assume, create both mailboxes under that identity (ordering
+   matters - section 61's "recreate the device after the persona switch,
+   not before" bug applies identically here), `SYS$CREPRC(LOGINOUT.EXE,
+   ...)`, write the SSH `exec` request's command string as the first
+   mailbox record, then forward the channel's own incoming data
+   (the client's piped stdin, if any) as subsequent mailbox writes,
+   verbatim - no new framing needed, per the finding above.
+3. A trailing synthetic `LOGOUT` (or equivalent) written once the SSH
+   channel's stdin side reaches EOF, so the spawned `LOGINOUT`/DCL exits
+   cleanly rather than sitting at a `$` prompt forever waiting for a
+   command that will never come (the real client already closed its
+   side) - mirrors what this probe did deliberately.
+4. The output mailbox's bytes get sent back over the channel as normal
+   channel data, same as the pty case; completion is "output mailbox
+   closed" (EOF), same nominal-status caveat as every other VMS process
+   in this port (section 68) - a real exit code still isn't available.
+5. One known wrinkle visible in the probe's own output: `SYLOGIN.COM`'s
+   `$ VERIFY`/`$ Set NoOn` echo lines came through as ordinary output,
+   since this is still a real `LOGINOUT` session with the account's
+   normal login procedure running. Worth deciding whether to suppress
+   this (a login-procedure concern, not a channel-mechanism one) before
+   shipping, but it's cosmetic, not a blocker - real remote-command tools
+   on VMS (and real interactive logins through this port's own pty path)
+   show the same banner-noise and nobody's found it objectionable there.
+
+**Files changed:** none in the real tree - `probe_noptyexec.c` was a
+disposable, standalone probe, built, run, and deleted off the VAX, same
+as every other research probe in this port.
+
+## 71. Non-pty `exec` implemented for real, four real bugs found and fixed,
+    verified end to end on the real VAX (2026-12-13)
+
+Picked up directly from section 70's design sketch, per Charles's "Do it" - the real
+implementation, not just a probe. New `vms/vms_exec.c`/`.h` (declared in
+`chansession.h`/`channel.h`, wired into `noptycommand()` in `svr-chansession.c` and the
+four VMS-conditional dispatch points in `common-channel.c` that the pty path already has
+equivalents of) mirror `vms_pty.c`'s proven async-AST/ring-buffer/self-pipe architecture,
+with two plain `SYS$CREMBX` mailboxes standing in for `SYS$INPUT`/`SYS$OUTPUT` instead of
+`PTD$CREATE`, and generic `SYS$QIO IO$_READVBLK`/`IO$_WRITEVBLK` instead of `PTD$READ`/
+`WRITE`. The persona-switch-then-create-mailboxes ordering (section 61's fix, reused
+identically) and the command-string-as-first-`SYS$INPUT`-record approach both worked
+exactly as section 70's probe predicted. Getting this from "compiles and links" to
+"actually works end to end" needed four more real, now-fixed bugs, found by live testing
+against the disposable `TESTSSH` account, not by inspection:
+
+**Bug 1: `queue_read()` never wired up a completion AST at all.** `SYS$QIO`'s `astadr`/
+`astprm` arguments were passed as `0, 0` - meaning `vms_exec_read_ast()` was never called
+by anything, ever. The spawned `LOGINOUT` ran its command correctly the whole time; its
+output just never made it into the ring buffer, so nothing ever reached the SSH channel.
+Silent failure, no error status anywhere - the kind of bug that only live output-watching
+catches, not a link or a probe. Fixed by passing the real AST routine/parameter.
+
+**Bug 2: a literal `\n` byte in the command write corrupted the command.** Each
+`SYS$QIO WRITEVBLK` to a mailbox is its own discrete message, and DCL reading `SYS$INPUT`
+from a mailbox treats the message boundary itself as the line terminator - there's no
+embedded newline byte in a normal terminal-driven command line either, for the same
+reason a VMS text file's record boundary isn't a byte in the file. Writing `"SHOW TIME\n"`
+as one message put the `\n` *inside* the last token DCL saw, producing a live,
+reproduced `%DCL-W-IVKEYW, unrecognized keyword ... \nTIME\n` (the error text's literal
+line break mid-token is itself the artifact). Symmetric with `vms_exec_read_ast()`'s
+*opposite* problem (section further down: DCL's own output records need a newline put
+*back*, since the driver strips it going the other way) - obvious in hindsight, not
+obvious before seeing a live error. Fixed by stripping any trailing `\n` from the command
+before writing it, rather than appending one.
+
+**Bug 3: the synthetic `LOGOUT` had the exact same embedded-newline bug**
+(`"\nLOGOUT\n"`), independently, in `vms_exec_send_eof()`. Same fix: no embedded `\n`
+bytes at all, just the bare `"LOGOUT"` token - the mailbox message boundary is the only
+terminator DCL needs.
+
+**Bug 4 (the subtle one): `vms_exec_read()` never drained the self-pipe's signal byte.**
+`vms_pty.c`'s own `vms_pty_read_running()` begins with a `while (read(pipe_rd, drain,
+...) == sizeof(drain)) {}` loop for exactly this reason, and `vms_exec_read()` was
+written without it. Every `signal_pipe()` write (one byte, on every AST completion)
+left that byte sitting unread forever, so `select()` kept reporting the self-pipe fd
+readable permanently after the very first signal - a genuine, confirmed-live busy loop
+(worker process pinned in `COM` state burning real CPU, `examine pc`/`psl` showing
+advancing, non-kernel, user-mode execution - not the section 24-27 kernel-spin class of
+bug, a different, new one). This one cost real investigation time because it was first
+mistaken for two *other*, unrelated things in sequence: initially for a resource-
+exhaustion artifact of this session's own repeated process kills (ruled out: reproduced
+on a clean `vaxctl stop`/`start` reboot too), then for a recurrence of sections 38-39's
+already-documented, still-open "`DCL` never prints its `$` prompt" pty stall (ruled out:
+that stall is a quiet `LEF` wait with no spawned child process even burning CPU, confirmed
+by checking for a `VAXSSH`-prefixed `LOGINOUT` child during the hang and finding none at
+all - this busy loop was happening *before* any process was even spawned, in the
+listener's own `select()` loop, not downstream of it). The real giveaway, once the fix's
+own temporary mainline-context debug logging was added back in cleanly (never inside an
+AST handler itself - a first pass that put logging there caused an *actual* second busy
+loop, a sharp reminder that this codebase keeps ASTs deliberately minimal for exactly that
+reason, reverted immediately): thousands of repeated "ring empty, eof=0" log lines at the
+identical timestamp, the unmistakable signature of a tight unblocking `select()` loop.
+
+**A genuine architectural correction, not just a bug fix: don't wait for the client's own
+channel EOF to send the synthetic `LOGOUT` at all.** The original design (section 70)
+assumed a real `ssh host command` client reliably sends `SSH_MSG_CHANNEL_EOF` once its own
+local stdin is exhausted, the same way a piped Unix command's stdin naturally closes.
+Confirmed live, directly, with temporary logging in `recv_msg_channel_eof()` itself: a
+real OpenSSH client - even given a genuinely-closing piped stdin (`printf 'x\n' | ssh ...`,
+not just an unredirected terminal) - **never sent it** for a plain one-shot remote command.
+This makes sense once stated plainly: on Unix, a dropbear session's termination is driven
+by the *child process exiting* (`SIGCHLD`/`waitpid`), not by the client's stdin EOF at
+all - a client has no reason to bother sending an EOF the server doesn't need. The design
+had this backwards for VMS, where the real gap is different: a spawned `LOGINOUT`/DCL
+session has no "run one command, like a non-interactive shell, then exit" mode the way
+`sh -c command` does; it just keeps sitting at a `$` prompt. The fix was architectural,
+not a tweak: queue the synthetic `LOGOUT` immediately behind the command at spawn time
+(`vms_exec_start()` calls `vms_exec_send_eof()` itself, right after writing the command -
+`vms_exec_send_eof()`'s existing "queue behind an in-flight write" logic, built for the
+EOF-driven case, turned out to be exactly the mechanism this needed too, called from a
+different trigger point), rather than waiting for a signal that mostly never arrives in
+practice. `common-channel.c`'s original `recv_eof`-driven call to the same function is
+kept, now a redundant no-op in the common case (`vms_exec_is_eof()` guards against double-
+queuing) - still useful for a client that keeps the channel open and forwards more stdin
+data after the initial command before finally sending a real EOF.
+
+**Verified end to end on the real VAX, repeatedly, not just once:** `SHOW TIME` and
+`SHOW SYSTEM` (multi-line output, correctly newline-separated) both return their real,
+correct output over a real SSH connection and close the session cleanly - `ssh` exits
+**0**, with DCL's own real job-termination accounting summary (`Buffered I/O count`,
+`Charged CPU time`, etc.) printed and received, no manual timeout needed at all. Tested
+with no piped stdin, with a closing pipe, and with extra piped data after the command
+(the last one hits the known, accepted limitation below without crashing or hanging).
+
+**Known, accepted limitation:** because `LOGOUT` is queued immediately behind the command
+rather than after the client's own stdin is confirmed exhausted, a command that needs to
+*read* further piped stdin (not just the command line itself) won't see it reliably - the
+session may already be closing by the time that data arrives over the network. This
+matches the stated goal from Charles's own framing of this work ("run a one-off remote
+command" automation, not general interactive piping) and is an explicit tradeoff, not an
+oversight; `vms_exec_write()`'s forwarding plumbing is all still there and correct for a
+client that happens to send its data fast enough, same as any other inherent race in a
+design that doesn't synchronize on an explicit "stdin fully drained" signal VMS mailboxes
+don't have a primitive for anyway.
+
+**Pre-existing, unrelated issue surfaced and then ruled back out while chasing Bug 4:**
+briefly suspected a stale struct-layout mismatch between separately-recompiled `.OBJ`
+files (since only `vms_exec.c` had been recompiled repeatedly this session, not every
+module referencing the `channel.h`/`chansession.h` fields added for this feature) - a
+real, worth-knowing risk in general, but a full `@BUILD_SERVER` (all 48 modules) and
+relink didn't change the busy-loop symptom, ruling it out for this specific bug. Also
+reconfirmed along the way that sections 38-39's own still-open pty stall did **not**
+recur during this session's testing (a `-tt` forced-pty login completed all the way to a
+real `$` prompt) - worth noting since it means that issue may be more intermittent/
+VAX-state-dependent than sections 38-39's own writeup implies, not something this
+section did anything to fix.
+
+**Files changed:**
+- `vms/vms_exec.c`/`.h` (new) - the real implementation; `vms_exec_read()` now drains the
+  self-pipe (Bug 4's fix) and `vms_exec_start()` queues the synthetic `LOGOUT` itself
+  (the architectural fix) in addition to section 70's original design.
+- `src/chansession.h`, `src/channel.h` - `struct VmsExec *vms_exec;` field, mirroring
+  `vms_pty`.
+- `src/svr-chansession.c` - `noptycommand()`'s VMS branch; `sesscheckclose()` and
+  `cleanupchansess()` VMS branches for the exec case.
+- `src/common-channel.c` - four `channel->vms_exec`-guarded dispatch points (write,
+  writefd readiness, read, spurious-EAGAIN) mirroring the existing `vms_pty` ones, plus
+  the `recv_eof`-driven `vms_exec_send_eof()` call (now a usually-redundant fallback, not
+  the primary mechanism).
+- `vms/lists/dropbear_server.txt`, `vms/stage_server.sh`, `vms/build_server.com` - build
+  wiring for the new source file.
+
+### Still open
+
+- The piped-stdin-into-command limitation above - accepted for the stated use case, not
+  pursued further.
+- Real exit-status propagation remains unavailable (section 68's existing finding) -
+  nominal-status-on-EOF, same as the pty path.
+- SFTP is **not** implemented by this work. The channel/process-spawning plumbing built
+  here is the same mechanism a VMS `sftp-server` would reuse (`sessioncommand()` maps the
+  SSH "sftp" subsystem request onto the exact same `noptycommand()` path, just substituting
+  `SFTPSERVER_PATH` for the client's command string) - but a real SFTP server still needs
+  its own, much larger, separate implementation: the actual SFTP wire protocol (~20
+  opcodes) mapped onto VMS's RMS/ODS-2 file model, most realistically by presenting a
+  synthetic POSIX-looking path view (translating `device:[dir]file.ext;ver` specs, picking
+  one fixed convention for file versions and record format) rather than trying to expose
+  ODS-2's real complexity through SFTP's inherently Unix-shaped wire format - the same
+  general approach IBM's z/OS Ported Tools `sftp-server` takes (layering SFTP over USS's
+  POSIX filesystem, handling real MVS datasets through a separate, bolted-on naming
+  convention rather than protocol extensions). Not started.
+- The `make_procname()`/`vms_make_procname()` cross-worker-process naming-collision risk
+  (both still a simple per-process counter starting at `01` each time, not globally
+  unique) is pre-existing (shared with the pty path) and not fixed by this section - it
+  surfaced once directly, as a live `%SYSTEM-F-DUPLNAM` when a leftover `LOGINOUT` from an
+  earlier, interrupted test collided with a fresh connection's own first spawn attempt.
+  Worth a real fix eventually (e.g. seeding the counter from the process's own PID), not
+  attempted here.
