@@ -272,7 +272,7 @@ void session_loop(void(*loophandler)(void)) {
 					read_packet();
 				}
 			}
-			
+
 			/* Process the decrypted packet. After this, the read buffer
 			 * will be ready for a new packet */
 			if (ses.payload != NULL) {

@@ -659,7 +659,6 @@ static int vms_pty_spawn_loginout_pubkey(VmsPty *pty, const char *username)
         pty->pid = 0;
         return -1;
     }
-
     queue_read(pty);
 
     return 0;
@@ -966,7 +965,9 @@ static int vms_pty_write_running(VmsPty *pty, const void *buf, unsigned len)
    bytes flowing through the pty, nothing synthesized or intercepted. */
 int vms_pty_read(VmsPty *pty, void *buf, unsigned len)
 {
-    if (!pty->logged_in) return vms_pty_read_prelogin(pty, buf, len);
+    if (!pty->logged_in) {
+        return vms_pty_read_prelogin(pty, buf, len);
+    }
     return vms_pty_read_running(pty, buf, len);
 }
 

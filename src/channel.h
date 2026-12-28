@@ -97,6 +97,12 @@ struct Channel {
 	 * (vms/vms_exec.h, PORTING.md sections 68/70) - set by
 	 * svr-chansession.c's noptycommand(). Mutually exclusive with vms_pty. */
 	struct VmsExec *vms_exec;
+
+	/* Same purpose again, but for the SSH *client*'s own local stdin/
+	 * stdout (vms/vms_cli_stdio.h, PORTING.md section 73) - set by
+	 * cli-chansession.c's cli_init_stdpipe_sess(). Mutually exclusive
+	 * with vms_pty/vms_exec, which are both server-only. */
+	struct VmsCliStdio *vms_cli_stdio;
 #endif
 };
 

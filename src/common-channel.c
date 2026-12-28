@@ -38,6 +38,7 @@
 #ifdef __VMS
 #include "vms_pty.h"
 #include "vms_exec.h"
+#include "vms_cli_stdio.h"
 #endif
 
 static void send_msg_channel_open_failure(unsigned int remotechan, int reason,
@@ -447,6 +448,8 @@ static int writechannel_fallback(struct Channel* channel, int fd, circbuffer *cb
 		written = circ_len1 ? vms_pty_write(channel->vms_pty, circ_p1, circ_len1) : 0;
 	} else if (channel->vms_exec) {
 		written = circ_len1 ? vms_exec_write(channel->vms_exec, circ_p1, circ_len1) : 0;
+	} else if (channel->vms_cli_stdio) {
+		written = circ_len1 ? vms_cli_stdio_write(channel->vms_cli_stdio, circ_p1, circ_len1) : 0;
 	} else
 #endif
 	written = write(fd, circ_p1, circ_len1);
@@ -613,6 +616,7 @@ void setchannelfds(fd_set *readfds, fd_set *writefds, int allow_reads) {
 				 * itself. */
 				&& (!channel->vms_pty || vms_pty_write_ready(channel->vms_pty))
 				&& (!channel->vms_exec || vms_exec_write_ready(channel->vms_exec))
+				&& (!channel->vms_cli_stdio || vms_cli_stdio_write_ready(channel->vms_cli_stdio))
 #endif
 				) {
 				dropbear_fd_set(channel->writefd, writefds);
@@ -790,6 +794,8 @@ static void send_msg_channel_data(struct Channel *channel, int isextended) {
 		len = vms_pty_read(channel->vms_pty, buf_getwriteptr(ses.writepayload, maxlen), maxlen);
 	} else if (!isextended && channel->vms_exec) {
 		len = vms_exec_read(channel->vms_exec, buf_getwriteptr(ses.writepayload, maxlen), maxlen);
+	} else if (!isextended && channel->vms_cli_stdio) {
+		len = vms_cli_stdio_read(channel->vms_cli_stdio, buf_getwriteptr(ses.writepayload, maxlen), maxlen);
 	} else
 #endif
 	len = read(fd, buf_getwriteptr(ses.writepayload, maxlen), maxlen);
@@ -821,6 +827,12 @@ static void send_msg_channel_data(struct Channel *channel, int isextended) {
 			buf_setpos(ses.writepayload, 0);
 			buf_setlen(ses.writepayload, 0);
 			TRACE(("leave send_msg_channel_data: vms_exec spurious EAGAIN, not closing"))
+			return;
+		}
+		if (channel->vms_cli_stdio && errno == EAGAIN) {
+			buf_setpos(ses.writepayload, 0);
+			buf_setlen(ses.writepayload, 0);
+			TRACE(("leave send_msg_channel_data: vms_cli_stdio spurious EAGAIN, not closing"))
 			return;
 		}
 #endif
@@ -1238,8 +1250,8 @@ void recv_msg_channel_open_confirmation() {
 	channel->remotechan =  buf_getint(ses.payload);
 	channel->transwindow = buf_getint(ses.payload);
 	channel->transmaxpacket = buf_getint(ses.payload);
-	
-	TRACE(("new chan remote %d local %d", 
+
+	TRACE(("new chan remote %d local %d",
 				channel->remotechan, channel->index))
 
 	/* Run the inithandler callback */

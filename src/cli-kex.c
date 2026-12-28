@@ -263,7 +263,10 @@ static void ask_to_confirm(const unsigned char* keyblob, unsigned int keybloblen
 	dropbear_exit("Didn't validate host key");
 }
 
-static FILE* open_known_hosts_file(int * readonly)
+/* "readonly" renamed to "is_readonly" throughout this function: DEC C on
+ * VAX reserves "readonly" as a VAX C storage-class extension keyword, not
+ * usable as a plain identifier (PORTING.md section 73). */
+static FILE* open_known_hosts_file(int * is_readonly)
 {
 	FILE * hostsfile = NULL;
 	char * filename = NULL;
@@ -299,13 +302,13 @@ static FILE* open_known_hosts_file(int * readonly)
 		hostsfile = fopen(filename, "a+");
 		
 		if (hostsfile != NULL) {
-			*readonly = 0;
+			*is_readonly = 0;
 			fseek(hostsfile, 0, SEEK_SET);
 		} else {
 			/* We mightn't have been able to open it if it was read-only */
 			if (errno == EACCES || errno == EROFS) {
 					TRACE(("trying readonly: %s", strerror(errno)))
-					*readonly = 1;
+					*is_readonly = 1;
 					hostsfile = fopen(filename, "r");
 			}
 		}
@@ -326,7 +329,7 @@ out:
 static void checkhostkey(const unsigned char* keyblob, unsigned int keybloblen) {
 
 	FILE *hostsfile = NULL;
-	int readonly = 0;
+	int is_readonly = 0;
 	unsigned int hostlen, algolen;
 	unsigned long len;
 	const char *algoname = NULL;
@@ -341,7 +344,7 @@ static void checkhostkey(const unsigned char* keyblob, unsigned int keybloblen) 
 
 	algoname = signkey_name_from_type(ses.newkeys->algo_hostkey, &algolen);
 
-	hostsfile = open_known_hosts_file(&readonly);
+	hostsfile = open_known_hosts_file(&is_readonly);
 	if (!hostsfile)	{
 		ask_to_confirm(keyblob, keybloblen, algoname);
 		/* ask_to_confirm will exit upon failure */
@@ -417,7 +420,7 @@ static void checkhostkey(const unsigned char* keyblob, unsigned int keybloblen) 
 
 	/* If we get here, they said yes */
 
-	if (readonly) {
+	if (is_readonly) {
 		TRACE(("readonly"))
 		goto out;
 	}

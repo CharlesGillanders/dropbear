@@ -308,11 +308,10 @@ struct clientsession {
 	cli_state state; /* Used to progress auth/channelsession etc */
 
 	int tty_raw_mode; /* Whether we're in raw mode (and have to clean up) */
-#ifndef __VMS
-	/* client-only (cli-chansession.c) - no termios on VMS, and this whole
-	 * struct is otherwise unused there (no client build on VMS, section 18) */
+	/* struct termios now exists on VMS too (vms/vms_compat.h, PORTING.md
+	 * section 73 - a compile-satisfying stub for now, not yet backed by
+	 * real $QIO terminal control) now that this port has a client build. */
 	struct termios saved_tio;
-#endif
 	int stdincopy;
 	int stdinflags;
 	int stdoutcopy;

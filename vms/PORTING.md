@@ -5857,3 +5857,125 @@ the existing, proven, fixed-path deployment exactly as it already was, which is 
   "@PCSI$DESTINATION:[SYSTEST]X_IVP.COM" ;`) could run a real smoke test (e.g. `dropbear
   -i -V` or similar) automatically right after install; not done here to keep this kit's
   first pass minimal and reviewable.
+
+## 74. Client shell mode: two real hangs found and fixed, real raw-mode terminal
+    control confirmed genuinely incomplete in this SIMH build (2026-12-16)
+
+Testing the client's interactive shell mode (`dbclient host`, no command - as opposed to
+section 71's non-pty `exec`) for the first time surfaced a real `$QIO`-based raw-mode TTY
+implementation for `vms/vms_cli_tty.c` (`tcgetattr()`/`tcsetattr()` had been stubs that
+always failed, per section 73). Charles approved building it ("go ahead and start to
+build it"); the very first test hung the **entire emulated VAX kernel**, not just the
+client, needing `vaxctl stop --force` to recover (PC pinned in a narrow kernel-mode
+range, matching the busy-loop signature from sections 23-24). Charles's explicit
+instruction was to investigate further rather than revert or water down the feature.
+
+**Two real, independent, now-fixed bugs turned out to be behind the hang - neither one
+was the new TTY code itself:**
+
+**Bug 1: the client's self-pipe fd was never added to `ses.maxfd`.** `cli-chansession.c`'s
+`cli_init_stdpipe_sess()` sets `channel->readfd`/`writefd` to the VMS self-pipe fd (section
+73) but never did `ses.maxfd = MAX(ses.maxfd, fd)`, unlike the server's equivalent
+`ptycommand()`. `session_loop()`'s `select(ses.maxfd+1, ...)` never examined a bit for
+that fd if it happened to be higher than whatever `ses.maxfd` already was - so once the
+server's banner output reached the client's `writebuf` (confirmed via targeted
+`setchannelfds()`/write-gate logging: `writebuf_used=67`, `cli_stdio_ready=1`, yet
+`vms_cli_stdio_write()` never called), it just sat there forever, no CPU spent, nothing
+displayed. This fully explains "hangs silently right after login" without any kernel
+involvement at all. Fixed with one line in `cli_init_stdpipe_sess()`.
+
+**Bug 2: `opts.recv_window` (and other `svr_getopts()` defaults) are zero for a VMS relay
+worker.** Section 67's multi-session relay architecture spawns each connection's worker
+via `SYS$CREPRC` with no real argv, so `main()` skips `svr_getopts()` entirely for it
+(`vms_relay_run_worker()` in `svr-main.c`) - but nothing filled in the defaults that
+function would otherwise have set. `opts.recv_window` stayed at its zero-initialized
+default, so the server advertised a **permanently zero send window** to every client in
+its `CHANNEL_OPEN_CONFIRMATION` (confirmed directly: added one log line to
+`recv_msg_channel_open_confirmation()`, saw `transwindow=0` on the client every time).
+That silently blocked all client-to-server channel data - i.e. every local keystroke in
+an interactive session - with no way to ever open back up (a window-adjust only ever
+*increases* an existing allowance). Server-to-client data was unaffected (that direction's
+window comes from the client's own open request instead), which is why this was never
+caught by section 71's exec-mode testing or by banner-only display testing - only real
+interactive typing exercises the direction this broke. Likely present since section 67
+landed; the pre-worker-architecture interactive-login tests (sections 27-38) predate it.
+Fixed by explicitly setting `opts.recv_window`/`keepalive_secs`/`idle_timeout_secs`/
+`max_duration_secs` in `vms_relay_run_worker()` before `commonsetup()`.
+
+Both fixes verified live: with both in place (real raw-mode TTY still temporarily
+disabled at this point), a real interactive session reaches a genuine remote `$` prompt
+and forwards typed keystrokes to the server (confirmed via `SHOW TIME` echoing back).
+
+**New test infrastructure: a second, independent terminal line.** Re-enabling the real
+`$QIO SETMODE` call reproduced the original full-kernel-hang symptom again, every time,
+as long as the client's local terminal was the same OPA0 console `vaxctl` itself drives
+- making it impossible to tell "real bug" from "two processes fighting over one physical
+device." `mv3900/mv3900.ini` had the MicroVAX's DZV11 terminal multiplexer explicitly
+disabled (`set dz disable`) with no replacement; enabling it (`set dz enable` +
+`attach dz 127.0.0.1:2324`, localhost-only, matching the existing console's own
+convention) gives VMS a second, genuinely separate terminal device (`TTA0:` after
+`MCR SYSGEN AUTOCONFIGURE ALL` - no new SYSGEN params needed, Qbus floating-address
+autoconfigure found it immediately). From the existing `SYSTEM` session on `vaxctl`'s own
+OPA0 console, `SPAWN/NOWAIT/INPUT=TTA0:/OUTPUT=TTA0: DBCLIENT ...` runs the client with
+`TTA0:` as its own local terminal - no new VMS login or credentials needed, since the
+spawned subprocess inherits `SYSTEM`'s already-authenticated identity. A real `telnet
+127.0.0.1 2324` (not a raw socket - telnet's own option negotiation turned out to matter;
+an unnegotiated raw socket produced confusing partial reads) drives it independently of
+`vaxctl`'s console entirely. One test-methodology trap worth remembering: VMS terminal
+type-ahead on a line persists across a `SPAWN` process being stopped and a new one
+started on the same device (no modem control configured), so a premature `send()` in one
+test attempt can silently corrupt the *next* attempt's input unless the stale subprocess
+is actually stopped first (`STOP/ID=...`), not just disconnected from.
+
+**Result: real `$QIO SETMODE` hangs even with zero console contention - confirmed, not
+inferred.** With the client running entirely on the isolated `TTA0:` line, `vaxctl`'s own
+OPA0 console stayed completely healthy and responsive throughout every test (`SHOW TIME`
+answered instantly even while the client sat hung). `vaxctl sim "examine pc"`/`"examine
+psl"` sampled repeatedly during the hang showed the VAX genuinely idling (`IPL=3`, address
+range matching ordinary VMS scheduler idle from other healthy tests) - not the CURMOD=K
+busy-loop signature from sections 23-24. The client process itself sits in `LEF` (blocked
+on an event flag), CPU and I/O counts frozen, forever. Direct before/after logging
+bracketing the exact `SYS$QIOW(..., VMS_CLI_IO_SETMODE, ...)` call in `vms_cli_setmode()`
+confirmed the "issuing" log prints but the "returned" log never does - the sychronous
+`$QIO` genuinely never completes. This reproduces intermittently (sometimes the same
+build reaches a real SYLOGIN banner and interactive prompt cleanly within ~20-40s,
+sometimes it hangs the same way forever), consistent with a lost or delayed I/O
+completion in this SIMH build's terminal emulation for this function code, rather than a
+deterministic logic bug in `vms_cli_tty.c` itself (which issues the identical `$QIO` the
+server's own already-proven `vms_pty_set_winsize()` does for the pty side, just against a
+different device type). Not pursued further this pass - would need comparing against Open
+SIMH's own DZ/console driver source, which neither section 73's SENSEMODE-is-safe finding
+nor any `PTD$`-specific precedent in this project actually covers.
+
+**Current state:** `vms_cli_setmode()` has an early `return 0;` (no-op, real `$QIO` dead
+code below it) pending that investigation; `tcgetattr()`'s real `SENSEMODE` call is left
+enabled (not implicated in the hang - confirmed separately, SENSEMODE-only builds reach a
+real banner reliably). Interactive shell mode therefore works end to end - real SSH
+session, real remote `$` prompt, real keystroke forwarding - just without the terminal
+actually being put into raw/no-local-echo mode, so a real human user would see local
+double-echo and no window-resize support until the `$QIO SETMODE` issue above is
+resolved. All temporary debug logging added during this investigation (`common-channel.c`,
+`vms_pty.c`, `vms_cli_stdio.c`, `vms_cli_tty.c`, `svr-main.c`'s comment only) has been
+removed; both fixes (`cli-chansession.c`'s `ses.maxfd`, `svr-main.c`'s
+`vms_relay_run_worker()` defaults) and the `mv3900.ini` DZ-line addition are kept
+permanently.
+
+**Files changed:**
+- `src/cli-chansession.c` - `ses.maxfd` fix in `cli_init_stdpipe_sess()`.
+- `src/svr-main.c` - `opts.recv_window`/`keepalive_secs`/`idle_timeout_secs`/
+  `max_duration_secs` defaults added to `vms_relay_run_worker()`.
+- `vms/vms_cli_tty.c` - real `$QIO SENSEMODE`-based `tcgetattr()` kept; real `$QIO
+  SETMODE`-based `tcsetattr()`/`vms_cli_setmode()` parked (no-op) pending the SIMH-level
+  investigation above.
+- `mv3900/mv3900.ini` - DZ multiplexer enabled, attached to a new localhost-only telnet
+  port (2324), as permanent test infrastructure.
+
+### Still open
+
+- The real `$QIO SETMODE` hang itself - root cause not found, only well-characterized
+  (intermittent, not a CPU spin, not console-contention-specific, confirmed via
+  before/after logging that the `$QIO` itself never completes).
+- Once SETMODE is resolved: real raw/no-echo mode and window-resize for the client: both
+  depend on it.
+- The `transwindow=0` anomaly noted early in this investigation turned out to be exactly
+  bug 2 above (`opts.recv_window`), not a separate thing - no longer open.

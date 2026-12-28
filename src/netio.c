@@ -28,12 +28,19 @@ struct dropbear_progress_connection {
 Does not close sockets */
 static void remove_connect(struct dropbear_progress_connection *c, m_list_elem *iter) {
 	if (c->res) {
+#ifdef __VMS
+		/* connect_remote()'s VMS branch points c->res at a function-static
+		 * struct (no real getaddrinfo() to free the result of - PORTING.md
+		 * section 73), not heap memory - neither freeaddrinfo() nor m_free()
+		 * applies; there's nothing to release. */
+#else
 		/* Only call freeaddrinfo if connection is not AF_UNIX. */
 		if (c->res->ai_family != AF_UNIX) {
 			freeaddrinfo(c->res);
 		} else {
 			m_free(c->res);
 		}
+#endif
 	}
 	m_free(c->remotehost);
 	m_free(c->remoteport);
@@ -214,17 +221,50 @@ struct dropbear_progress_connection *connect_remote(const char* remotehost, cons
 	hints.ai_socktype = SOCK_STREAM;
 	hints.ai_family = AF_UNSPEC;
 
+#ifdef __VMS
+	/* No getaddrinfo() at all on this VAX's TCP/IP stack (confirmed, ENOSYS -
+	 * PORTING.md section 20), same gap dropbear_listen() already works
+	 * around (listener.c) by building one addrinfo node by hand - but that
+	 * shim only ever needs loopback/INADDR_ANY, where this client needs an
+	 * arbitrary caller-given target. First cut (PORTING.md section 73):
+	 * numeric IPv4 literals only, via inet_addr() - real hostname resolution
+	 * would need a genuine VMS/UCX-native resolver, not attempted yet. */
+	{
+		static struct sockaddr_in vms_connect_addr;
+		static struct addrinfo vms_connect_ai;
+		unsigned long addr = inet_addr(remotehost);
+		if (addr == (unsigned long)-1) {
+			const char *msg = "VMS dbclient only supports numeric IPv4 addresses so far (no resolver)";
+			c->errstring = (char*)m_malloc(strlen(msg) + 1);
+			strcpy(c->errstring, msg);
+			c->res = NULL;
+		} else {
+			memset(&vms_connect_addr, 0, sizeof(vms_connect_addr));
+			vms_connect_addr.sin_family = AF_INET;
+			vms_connect_addr.sin_port = htons((unsigned short)atoi(remoteport));
+			vms_connect_addr.sin_addr.s_addr = addr;
+			memset(&vms_connect_ai, 0, sizeof(vms_connect_ai));
+			vms_connect_ai.ai_family = AF_INET;
+			vms_connect_ai.ai_socktype = SOCK_STREAM;
+			vms_connect_ai.ai_addrlen = sizeof(vms_connect_addr);
+			vms_connect_ai.ai_addr = (struct sockaddr *)&vms_connect_addr;
+			c->res = &vms_connect_ai;
+			c->res_iter = c->res;
+		}
+	}
+#else
 	err = getaddrinfo(remotehost, remoteport, &hints, &c->res);
 	if (err) {
 		int len;
 		len = 100 + strlen(gai_strerror(err));
 		c->errstring = (char*)m_malloc(len);
-		snprintf(c->errstring, len, "Error resolving '%s' port '%s'. %s", 
+		snprintf(c->errstring, len, "Error resolving '%s' port '%s'. %s",
 				remotehost, remoteport, gai_strerror(err));
 		TRACE(("Error resolving: %s", gai_strerror(err)))
 	} else {
 		c->res_iter = c->res;
 	}
+#endif
 	
 	if (bind_address) {
 		c->bind_address = m_strdup(bind_address);

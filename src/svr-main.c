@@ -183,6 +183,23 @@ static void vms_relay_run_worker(int port) {
 	int sock;
 	struct sockaddr_in addr;
 
+	/* svr_getopts() never runs for a worker (see the comment above this
+	 * function), so the channel flow-control/housekeeping defaults it
+	 * would normally set into opts are otherwise left at their
+	 * zero-initialised default - in particular opts.recv_window=0, which
+	 * the server then advertises as the client's send window in every
+	 * channel open confirmation, permanently blocking all client-to-
+	 * server channel data (local keystrokes in an interactive session)
+	 * with no way to ever open back up. Server-to-client data is
+	 * unaffected (that direction's window comes from the client's own
+	 * open request instead), which is why this was never caught by
+	 * exec-mode or banner-only testing - only interactive typing
+	 * exercises it. */
+	opts.recv_window = DEFAULT_RECV_WINDOW;
+	opts.keepalive_secs = DEFAULT_KEEPALIVE;
+	opts.idle_timeout_secs = DEFAULT_IDLE_TIMEOUT;
+	opts.max_duration_secs = DEFAULT_MAX_DURATION;
+
 	commonsetup();
 	seedrandom();
 
@@ -385,7 +402,15 @@ static void main_noinetd(int argc, char ** argv, const char* multipath) {
 
 			if (FD_ISSET(vms_relays[i].client_sock, &fds)) {
 				n = read(vms_relays[i].client_sock, relaybuf, sizeof(relaybuf));
-				if (n <= 0 || write(vms_relays[i].relay_sock, relaybuf, n) != n) {
+				/* UCX's select() can report a socket readable when a
+				 * subsequent read() still returns EAGAIN (the same spurious-
+				 * readable quirk already worked around for channel fds in
+				 * common-channel.c's send_msg_channel_data()) - a real
+				 * client is still there, so don't tear down the relay for
+				 * it, just leave the byte(s) for the next select() pass. */
+				if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+					/* fall through, nothing to relay this pass */
+				} else if (n <= 0 || write(vms_relays[i].relay_sock, relaybuf, n) != n) {
 					m_close(vms_relays[i].client_sock);
 					m_close(vms_relays[i].relay_sock);
 					vms_relays[i].client_sock = -1;
@@ -397,7 +422,9 @@ static void main_noinetd(int argc, char ** argv, const char* multipath) {
 
 			if (FD_ISSET(vms_relays[i].relay_sock, &fds)) {
 				n = read(vms_relays[i].relay_sock, relaybuf, sizeof(relaybuf));
-				if (n <= 0 || write(vms_relays[i].client_sock, relaybuf, n) != n) {
+				if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+					/* see matching comment above */
+				} else if (n <= 0 || write(vms_relays[i].client_sock, relaybuf, n) != n) {
 					m_close(vms_relays[i].client_sock);
 					m_close(vms_relays[i].relay_sock);
 					vms_relays[i].client_sock = -1;

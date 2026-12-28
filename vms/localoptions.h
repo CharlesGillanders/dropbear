@@ -76,6 +76,19 @@
 #define DROPBEAR_SVR_PUBKEY_AUTH     1
 #define DROPBEAR_SVR_PUBKEY_OPTIONS  0
 
+/* ---- SSH client (PORTING.md section 73) -------------------------------- */
+/* Pubkey-only for now: getpass() doesn't exist on this DEC C RTL at all (no
+ * link symbol, confirmed by probe) and DROPBEAR_CLI_PASSWORD_AUTH is what
+ * gates every call site (cli-auth.c/cli-authpasswd.c) - turning it off
+ * removes the problem entirely rather than needing a stub, and the
+ * project's existing RSA key infrastructure (signkey.c, already built)
+ * covers client auth without it. A real VMS no-echo-read replacement for
+ * getpass() is a separate, later piece of work if client-side password
+ * auth is ever wanted. */
+#define DROPBEAR_CLI_PASSWORD_AUTH   0
+#define DROPBEAR_CLI_PUBKEY_AUTH     1
+#define DROPBEAR_CLI_ASKPASS_HELPER  0
+
 /* ---- misc ------------------------------------------------------------- */
 #define DROPBEAR_SFTPSERVER          0
 #define DO_MOTD                      0

@@ -34,6 +34,9 @@
 #include "termcodes.h"
 #include "chansession.h"
 #include "agentfwd.h"
+#ifdef __VMS
+#include "vms_cli_stdio.h"
+#endif
 
 static void cli_closechansess(const struct Channel *channel);
 static int cli_initchansess(struct Channel *channel);
@@ -83,8 +86,14 @@ out:
 	
 
 /* If the main session goes, we close it up */
-static void cli_closechansess(const struct Channel *UNUSED(channel)) {
+static void cli_closechansess(const struct Channel *channel) {
 	cli_tty_cleanup(); /* Restore tty modes etc */
+
+#ifdef __VMS
+	if (channel->vms_cli_stdio) {
+		vms_cli_stdio_close(channel->vms_cli_stdio);
+	}
+#endif
 
 	/* This channel hasn't gone yet, so we have > 1 */
 	if (ses.chancount > 1) {
@@ -333,6 +342,37 @@ static void send_chansess_shell_req(const struct Channel *channel) {
 
 /* Shared for normal client channel and netcat-alike */
 static int cli_init_stdpipe_sess(struct Channel *channel) {
+#ifdef __VMS
+	/* VMS's UCX select() can't mix a real socket fd with the console
+	 * device fd (same restriction already found for the internal
+	 * signal_pipe() wakeup pipe, PORTING.md sections 16-17/20) - use a
+	 * loopback-socket self-pipe for readfd/writefd instead, with the
+	 * real transfer done out-of-band via vms_cli_stdio_read()/_write().
+	 * See vms/vms_cli_stdio.h and PORTING.md section 73. */
+	int fd = vms_cli_stdio_start(&channel->vms_cli_stdio);
+	if (fd < 0) {
+		dropbear_exit("Failed to set up local terminal I/O");
+	}
+	channel->writefd = fd;
+	channel->readfd = fd;
+	/* session_loop()'s select(ses.maxfd+1, ...) only examines fds below
+	 * this - without updating it here, a self-pipe fd higher than
+	 * whatever ses.maxfd already was (e.g. from the ssh socket itself)
+	 * never gets looked at, so select() can never report it readable or
+	 * writable no matter what dropbear_fd_set() does. svr-chansession.c's
+	 * ptycommand() already does this for the server's own vms_pty fd. */
+	ses.maxfd = MAX(ses.maxfd, fd);
+	/* channel->errfd is left at newchannel()'s FD_CLOSED default - no
+	 * local stderr handling yet for the VMS client (PORTING.md section
+	 * 73), same scoping cut vms_exec.c's non-pty exec made server-side. */
+	/* readfd and writefd are the same single self-pipe fd here, exactly
+	 * like svr-chansession.c's own vms_exec-based noptycommand() - needs
+	 * bidir_fd=1 so close_chan_fd() shutdown()s just the one direction
+	 * instead of m_close()ing the fd outright the moment local stdin
+	 * (read side) hits EOF, which otherwise tears down the write side
+	 * too and ends the whole session before the exec reply ever arrives. */
+	channel->bidir_fd = 1;
+#else
 	channel->writefd = STDOUT_FILENO;
 	setnonblocking(STDOUT_FILENO);
 
@@ -341,9 +381,10 @@ static int cli_init_stdpipe_sess(struct Channel *channel) {
 
 	channel->errfd = STDERR_FILENO;
 	setnonblocking(STDERR_FILENO);
+	channel->bidir_fd = 0;
+#endif
 
 	channel->extrabuf = cbuf_new(opts.recv_window);
-	channel->bidir_fd = 0;
 	return 0;
 }
 
@@ -438,7 +479,12 @@ do_escape(unsigned char c) {
 		case 0x1a:
 			/* ctrl-z */
 			cli_tty_cleanup();
+#ifndef __VMS
+			/* No VMS job control, and kill() itself is confirmed to crash
+			 * on this DEC C RTL regardless (vms/PORTING.md section 73) -
+			 * just skip the suspend-to-background and come straight back. */
 			kill(getpid(), SIGTSTP);
+#endif
 			/* after continuation */
 			cli_tty_setup();
 			cli_ses.winchange = 1;

@@ -45,3 +45,4 @@ vms/vms_random.c
 vms/vms_snprintf.c
 vms/vms_relay.c
 vms/vms_exec.c
+vms/vms_cli_stdio.c
