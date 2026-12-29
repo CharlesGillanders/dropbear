@@ -11,7 +11,7 @@
 -- both must be created fresh, per installation, from real entropy, not
 -- shipped baked into a kit).
 
-product CGILLANDERS VAXVMS DROPBEAR V1.0 full ;
+product VAXSSH VAXVMS DROPBEAR V1.0 full ;
 
     directory [OBJ] ;
     directory [VMS] ;
